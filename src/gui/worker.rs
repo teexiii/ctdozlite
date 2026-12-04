@@ -774,6 +774,8 @@ pub enum WorkerCmd {
         file_name: String,
         download_dir: String,
         backup_scope: std::sync::Arc<BackupMediaScope>,
+        /// Message whose card shows this download's progress and result.
+        msg_id: String,
     },
     /// Save a photo or video into the OS user's Downloads folder
     /// ([`crate::account_manager::os_downloads_dir`]); answered with `GuiEvent::MediaSaved`.
@@ -7465,6 +7467,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             file_name,
                             download_dir,
                             backup_scope,
+                            msg_id,
                         } => {
                             if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
                                 let tx = gui_tx.clone();
@@ -7476,7 +7479,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         std::path::Path::new(download_dir.trim())
                                     };
                                     let result = save_backup_media(&backup_scope, &id, &file_name, dir);
-                                    let _ = tx.send(GuiEvent::FileDownloaded(result));
+                                    let _ = tx.send(GuiEvent::FileDownloaded { msg_id, result });
                                     ctx.request_repaint();
                                 });
                                 continue;
@@ -7492,15 +7495,37 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default(),
                                     )
                                 };
+                                let progress_tx = gui_tx_clone.clone();
+                                let progress_ctx = ctx_clone.clone();
+                                let progress_id = msg_id.clone();
+                                let mut last_report = std::time::Instant::now();
                                 let res = download_attachment_with_original_name(
                                     &client,
                                     &url,
                                     &file_name,
                                     &download_dir,
                                     &uin,
+                                    |received, total| {
+                                        if last_report.elapsed()
+                                            >= std::time::Duration::from_millis(150)
+                                        {
+                                            last_report = std::time::Instant::now();
+                                            let _ = progress_tx.send(
+                                                GuiEvent::FileDownloadProgress {
+                                                    msg_id: progress_id.clone(),
+                                                    received,
+                                                    total,
+                                                },
+                                            );
+                                            progress_ctx.request_repaint();
+                                        }
+                                    },
                                 )
                                 .await;
-                                let _ = gui_tx_clone.send(GuiEvent::FileDownloaded(res));
+                                let _ = gui_tx_clone.send(GuiEvent::FileDownloaded {
+                                    msg_id,
+                                    result: res,
+                                });
                                 ctx_clone.request_repaint();
                             });
                         }
@@ -8024,6 +8049,17 @@ pub(crate) async fn stream_response_to_unique_file(
     target_dir: std::path::PathBuf,
     file_name: String,
 ) -> Result<(String, std::path::PathBuf), String> {
+    stream_response_to_unique_file_with_progress(resp, target_dir, file_name, |_| {}).await
+}
+
+/// Same as [`stream_response_to_unique_file`], reporting the cumulative number of bytes
+/// received after every chunk so callers can drive a progress bar.
+pub(crate) async fn stream_response_to_unique_file_with_progress(
+    resp: &mut reqwest::Response,
+    target_dir: std::path::PathBuf,
+    file_name: String,
+    mut on_progress: impl FnMut(u64),
+) -> Result<(String, std::path::PathBuf), String> {
     let (file, final_name, dest_path) = tokio::task::spawn_blocking(move || {
         crate::storage_manager::create_unique_file_atomic(&target_dir, &file_name)
     })
@@ -8066,12 +8102,15 @@ pub(crate) async fn stream_response_to_unique_file(
     });
 
     let mut stream_err: Option<String> = None;
+    let mut received: u64 = 0;
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
+                received += chunk.len() as u64;
                 if tx.send(Some(chunk.to_vec())).await.is_err() {
                     break;
                 }
+                on_progress(received);
             }
             Ok(None) => {
                 let _ = tx.send(None).await;
@@ -8104,6 +8143,7 @@ async fn download_attachment_with_original_name(
     file_name: &str,
     download_dir: &str,
     account_uin: &str,
+    mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(String, String), String> {
     let clean_name = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, url);
     let mut resp = client
@@ -8119,8 +8159,33 @@ async fn download_attachment_with_original_name(
     let category = crate::storage_manager::MediaCategory::from_filename(&clean_name);
     let target_dir = crate::storage_manager::ensure_media_category_dir(account_uin, category);
 
-    let (final_name, dest_path) =
-        stream_response_to_unique_file(&mut resp, target_dir, clean_name).await?;
+    // The response headers already tell us the size: when an earlier download of the same
+    // file is on disk, reuse it instead of creating `name (1).ext` (also across restarts).
+    let total = resp.content_length();
+    {
+        let dir = target_dir.clone();
+        let name = clean_name.clone();
+        let existing = tokio::task::spawn_blocking(move || {
+            crate::file_download::find_existing_download(&dir, &name, total)
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ kiểm tra tập tin: {e}"))?;
+        if let Some(path) = existing {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or(clean_name);
+            return Ok((name, path.display().to_string()));
+        }
+    }
+
+    let (final_name, dest_path) = stream_response_to_unique_file_with_progress(
+        &mut resp,
+        target_dir,
+        clean_name,
+        |received| on_progress(received, total),
+    )
+    .await?;
     Ok((final_name, dest_path.display().to_string()))
 }
 
