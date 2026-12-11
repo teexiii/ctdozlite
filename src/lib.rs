@@ -33,6 +33,7 @@ pub mod mention_keys;
 /// Exact quoted-message references in loaded conversations.
 pub mod message_navigation;
 pub mod param_cipher;
+pub mod photo_album_layout;
 /// Group poll detail, vote state and request params.
 pub mod poll;
 pub mod qr;
