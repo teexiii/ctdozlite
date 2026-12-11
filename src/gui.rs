@@ -1150,6 +1150,10 @@ pub enum GuiEvent {
         /// `(file_name, full_path)` on success.
         result: Result<(String, String), String>,
     },
+    /// A file saved from this message's card was moved or deleted outside the app.
+    SavedFileMissing {
+        msg_id: String,
+    },
     /// Throttled byte counter for an in-flight attachment download.
     FileDownloadProgress {
         msg_id: String,
@@ -3286,11 +3290,9 @@ pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
     "call_remote_video_5",
 ];
 
-/// Inserts or replaces a texture in both `textures` and `texture_lru`. Every new texture is
-/// protected from eviction by the rest of this frame's batch until it has been painted once:
-/// when the textures on screen already exceed the budget, two textures arriving together would
-/// otherwise evict each other, get re-requested and loop forever (a viewer flipping between its
-/// HD image and the thumbnail). Active call video frames are also marked used.
+/// Inserts or replaces a texture in both `textures` and `texture_lru`, protected until its first
+/// paint (see [`crate::media_resources::ResourceLru::insert_until_painted`]); otherwise a viewer
+/// flips between its HD image and the thumbnail. Active call video frames are also marked used.
 pub(super) fn insert_texture_with_lru<T>(
     textures: &mut HashMap<String, T>,
     texture_lru: &mut crate::media_resources::ResourceLru,
@@ -3304,8 +3306,7 @@ pub(super) fn insert_texture_with_lru<T>(
     if protect_call_frame && key.starts_with("call_") {
         mark_texture_used(&key);
     }
-    last_frame_textures.insert(key.clone());
-    for evicted_key in texture_lru.insert_protecting(key, bytes, last_frame_textures) {
+    for evicted_key in texture_lru.insert_until_painted(key, bytes, last_frame_textures) {
         textures.remove(&evicted_key);
     }
 }
@@ -4702,7 +4703,8 @@ impl ZaloGuiApp {
                     self.backup_operation = None;
                     self.backup_status = match result {
                         Ok((report, updates, refreshed)) => {
-                            for incoming in updates {
+                            for mut incoming in updates {
+                                crate::text_normalize::normalize_thread_text(&mut incoming);
                                 if let Some(existing) =
                                     self.threads.iter_mut().find(|t| t.id == incoming.id)
                                 {
@@ -5410,8 +5412,11 @@ impl ZaloGuiApp {
                     uin,
                     name,
                     avatar,
-                    threads,
+                    mut threads,
                 } => {
+                    for thread in &mut threads {
+                        crate::text_normalize::normalize_thread_text(thread);
+                    }
                     // Worker đã snapshot DB acc cũ trước khi switch — flush pending
                     // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
                     self.flush_group_note_pending();
@@ -7078,7 +7083,8 @@ impl ZaloGuiApp {
                         self.hydrating_threads.clear();
                     }
                     if !threads.is_empty() {
-                        for nt in threads {
+                        for mut nt in threads {
+                            crate::text_normalize::normalize_thread_text(&mut nt);
                             let is_pinned = nt.presentation.pinned
                                 || self.settings.pinned_threads.contains(&nt.id)
                                 || crate::chat::is_pinned_in_list(
@@ -7301,6 +7307,13 @@ impl ZaloGuiApp {
                         self.show_toast(msg);
                     }
                 },
+                GuiEvent::SavedFileMissing { msg_id } => {
+                    // Drop the stale "saved" state so the card offers to download again.
+                    set_file_download_state(ctx, &msg_id, None);
+                    self.show_toast(
+                        "⚠️ Tập tin đã lưu không còn trên máy, hãy tải lại.".to_string(),
+                    );
+                }
                 GuiEvent::MediaSaved { url, result } => {
                     self.saving_media.remove(&url);
                     match result {
@@ -7315,10 +7328,7 @@ impl ZaloGuiApp {
                     self.saving_media.remove(&album_key);
                     match result {
                         Ok((saved, 0, dir)) => self.show_toast_with_reveal(
-                            format!(
-                                "Đã lưu {saved} ảnh vào thư mục \"{}\"",
-                                folder_label(&dir)
-                            ),
+                            format!("Đã lưu {saved} ảnh vào thư mục \"{}\"", folder_label(&dir)),
                             dir,
                         ),
                         Ok((saved, failed, dir)) => self.show_toast_with_reveal(
@@ -9799,40 +9809,6 @@ pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) 
         WindowsCloseAction::Minimize
     } else {
         WindowsCloseAction::Park
-    }
-}
-
-#[cfg(test)]
-mod texture_cache_tests {
-    use super::*;
-
-    #[test]
-    fn textures_loaded_together_never_evict_each_other_over_budget() {
-        let mut textures: HashMap<String, u8> = HashMap::new();
-        let mut lru = crate::media_resources::ResourceLru::new(10);
-        // An on-screen photo already fills the whole budget.
-        let mut on_screen: HashSet<String> = HashSet::from(["tile".to_string()]);
-        let mut put = |key: &str, bytes: u64| {
-            insert_texture_with_lru(
-                &mut textures,
-                &mut lru,
-                &mut on_screen,
-                key.into(),
-                0,
-                bytes,
-                false,
-            );
-        };
-        put("tile", 10);
-        // The viewer's HD image and a strip thumbnail arrive in the same batch.
-        put("hd_photo", 8);
-        put("strip", 4);
-        for key in ["tile", "hd_photo", "strip"] {
-            assert!(
-                textures.contains_key(key),
-                "{key} evicted before first paint"
-            );
-        }
     }
 }
 
