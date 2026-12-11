@@ -1161,6 +1161,11 @@ pub enum GuiEvent {
         url: String,
         result: Result<(String, String), String>,
     },
+    /// Answer to `WorkerCmd::SaveAlbum`; `result` is `(saved, failed, folder_path)`.
+    AlbumSaved {
+        album_key: String,
+        result: Result<(usize, usize, String), String>,
+    },
     /// Worker đã tải + trích text xem trước tài liệu (session-only).
     DocPreviewReady {
         msg_id: String,
@@ -3281,8 +3286,11 @@ pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
     "call_remote_video_5",
 ];
 
-/// Inserts or replaces a texture in both `textures` and `texture_lru`, protecting active call
-/// video frames from same-batch eviction before their first paint in `render_call_overlay`.
+/// Inserts or replaces a texture in both `textures` and `texture_lru`. Every new texture is
+/// protected from eviction by the rest of this frame's batch until it has been painted once:
+/// when the textures on screen already exceed the budget, two textures arriving together would
+/// otherwise evict each other, get re-requested and loop forever (a viewer flipping between its
+/// HD image and the thumbnail). Active call video frames are also marked used.
 pub(super) fn insert_texture_with_lru<T>(
     textures: &mut HashMap<String, T>,
     texture_lru: &mut crate::media_resources::ResourceLru,
@@ -3295,8 +3303,8 @@ pub(super) fn insert_texture_with_lru<T>(
     textures.insert(key.clone(), tex);
     if protect_call_frame && key.starts_with("call_") {
         mark_texture_used(&key);
-        last_frame_textures.insert(key.clone());
     }
+    last_frame_textures.insert(key.clone());
     for evicted_key in texture_lru.insert_protecting(key, bytes, last_frame_textures) {
         textures.remove(&evicted_key);
     }
@@ -3633,6 +3641,37 @@ impl ZaloGuiApp {
                 self.saving_media.insert(track_key);
             }
             self.show_toast("Đang lưu tập tin về máy…");
+        } else {
+            self.show_toast("Không thể khởi động tác vụ lưu tập tin");
+        }
+    }
+
+    /// Ask the worker to save every photo of an album into a new subfolder of the configured
+    /// download directory, named after the chat and the download time; repeat clicks are
+    /// ignored while it is still saving.
+    pub(super) fn save_album(
+        &mut self,
+        album_key: String,
+        chat_name: String,
+        items: Vec<(String, String)>,
+    ) {
+        if self.saving_media.contains(&album_key) {
+            self.show_toast("Album đang được tải, vui lòng chờ…");
+            return;
+        }
+        let count = items.len();
+        if WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::SaveAlbum {
+                album_key: album_key.clone(),
+                chat_name,
+                download_dir: self.settings.download_dir.clone(),
+                items,
+                backup_scope: backup_media_scope(),
+            })
+            .is_ok()
+        }) {
+            self.saving_media.insert(album_key);
+            self.show_toast(format!("Đang tải {count} ảnh…"));
         } else {
             self.show_toast("Không thể khởi động tác vụ lưu tập tin");
         }
@@ -7272,6 +7311,26 @@ impl ZaloGuiApp {
                         Err(e) => self.show_toast(format!("Lỗi tải về: {e}")),
                     }
                 }
+                GuiEvent::AlbumSaved { album_key, result } => {
+                    self.saving_media.remove(&album_key);
+                    match result {
+                        Ok((saved, 0, dir)) => self.show_toast_with_reveal(
+                            format!(
+                                "Đã lưu {saved} ảnh vào thư mục \"{}\"",
+                                folder_label(&dir)
+                            ),
+                            dir,
+                        ),
+                        Ok((saved, failed, dir)) => self.show_toast_with_reveal(
+                            format!(
+                                "Đã lưu {saved} ảnh vào \"{}\", {failed} ảnh lỗi",
+                                folder_label(&dir)
+                            ),
+                            dir,
+                        ),
+                        Err(e) => self.show_toast(format!("Lỗi tải album: {e}")),
+                    }
+                }
                 GuiEvent::DocPreviewReady {
                     msg_id,
                     text,
@@ -7433,6 +7492,14 @@ pub(crate) fn file_download_state(
     msg_id: &str,
 ) -> Option<crate::file_download::FileDownloadState> {
     ctx.data(|data| data.get_temp(file_download_state_id(msg_id)))
+}
+
+/// Last component of a folder path, for toasts that name the folder without the full path.
+fn folder_label(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
 }
 
 /// Hiện file trong trình quản lý file của OS (Finder/Explorer/xdg-open cha).
@@ -9732,6 +9799,40 @@ pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) 
         WindowsCloseAction::Minimize
     } else {
         WindowsCloseAction::Park
+    }
+}
+
+#[cfg(test)]
+mod texture_cache_tests {
+    use super::*;
+
+    #[test]
+    fn textures_loaded_together_never_evict_each_other_over_budget() {
+        let mut textures: HashMap<String, u8> = HashMap::new();
+        let mut lru = crate::media_resources::ResourceLru::new(10);
+        // An on-screen photo already fills the whole budget.
+        let mut on_screen: HashSet<String> = HashSet::from(["tile".to_string()]);
+        let mut put = |key: &str, bytes: u64| {
+            insert_texture_with_lru(
+                &mut textures,
+                &mut lru,
+                &mut on_screen,
+                key.into(),
+                0,
+                bytes,
+                false,
+            );
+        };
+        put("tile", 10);
+        // The viewer's HD image and a strip thumbnail arrive in the same batch.
+        put("hd_photo", 8);
+        put("strip", 4);
+        for key in ["tile", "hd_photo", "strip"] {
+            assert!(
+                textures.contains_key(key),
+                "{key} evicted before first paint"
+            );
+        }
     }
 }
 
