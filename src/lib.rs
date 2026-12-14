@@ -87,6 +87,8 @@ pub mod tg_bridge;
 
 /// Native notification authorization without delivery.
 pub mod native_notifications;
+/// Direct cross-platform image layout and OS printing backend (#277).
+pub mod image_print;
 
 #[cfg(any(windows, test))]
 mod clipboard_dib;
