@@ -222,8 +222,7 @@ fn apply(name: &str, plan: &RunEntryPlan) -> Result<SyncOutcome, String> {
     let key_path = wide(RUN_KEY);
     let value_name = wide(name);
     let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: all pointers reference live, nul-terminated UTF-16 buffers or a valid out slot;
-    // the opened key is closed below on every path.
+    // SAFETY: pointers are live nul-terminated buffers or a valid out slot; the key is closed below.
     let status = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,

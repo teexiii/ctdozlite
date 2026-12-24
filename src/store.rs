@@ -160,6 +160,61 @@ pub fn parse_search_query(raw: &str) -> SearchQuery {
     q
 }
 
+/// SQL of [`MessageStore::list_unread_threads`] with an extra `WHERE` filter and a `LIMIT`
+/// expression, so the one-thread lookup [`MessageStore::unread_thread`] counts exactly the same way.
+///
+/// The preview text and sender are bare columns beside the only `MAX(m.ts)` aggregate, so SQLite
+/// takes them from the newest row of the group, which is always an unread message. Ids compare as
+/// numbers: leading zeros dropped, then length first, then lexicographically.
+macro_rules! unread_threads_sql {
+    ($filter:literal, $limit:literal) => {
+        concat!(
+            "SELECT t.thread_id, COALESCE(t.name, ''), COALESCE(t.is_group, 0), t.last_read_msg_id,
+                    COUNT(m.msg_id), MAX(m.ts), COALESCE(m.text, ''), COALESCE(m.sender_name, '')
+             FROM threads t
+             JOIN messages m ON m.thread_id = t.thread_id
+             WHERE t.last_read_msg_id != '' AND t.last_read_msg_id NOT GLOB '*[^0-9]*'
+               AND COALESCE(m.is_outgoing, 0) = 0
+               AND m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*'
+               AND (length(ltrim(m.msg_id, '0')) > length(ltrim(t.last_read_msg_id, '0'))
+                    OR (length(ltrim(m.msg_id, '0')) = length(ltrim(t.last_read_msg_id, '0'))
+                        AND ltrim(m.msg_id, '0') > ltrim(t.last_read_msg_id, '0'))) ",
+            $filter,
+            " GROUP BY t.thread_id
+             ORDER BY MAX(m.ts) DESC
+             LIMIT ",
+            $limit
+        )
+    };
+}
+
+fn unread_summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UnreadThreadSummary> {
+    Ok(UnreadThreadSummary {
+        thread_id: r.get(0)?,
+        name: r.get(1)?,
+        is_group: r.get::<_, i64>(2)? != 0,
+        last_read_msg_id: r.get(3)?,
+        unread_count: r.get::<_, i64>(4)?.max(0) as usize,
+        latest_ts: r.get(5).unwrap_or(0),
+        latest_text: r.get(6).unwrap_or_default(),
+        latest_sender: r.get(7).unwrap_or_default(),
+    })
+}
+
+/// One thread with unread incoming messages (see [`MessageStore::list_unread_threads`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadThreadSummary {
+    pub thread_id: String,
+    pub name: String,
+    pub is_group: bool,
+    pub last_read_msg_id: String,
+    pub unread_count: usize,
+    /// Epoch milliseconds of the newest unread message.
+    pub latest_ts: i64,
+    pub latest_text: String,
+    pub latest_sender: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct StoredThread {
     pub thread_id: String,
@@ -178,7 +233,72 @@ pub struct StoredThread {
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
+
+/// FTS5 index over `messages.text` / `messages.sender_name`, keyed by `messages.rowid`.
+const FTS_TABLE: &str = "messages_fts";
+
+/// Guard on `messages_fts_au`: an UPDATE that leaves both indexed columns as they were does not
+/// rewrite the FTS row. Also the marker [`MessageStore::ensure_fts_update_trigger`] looks for.
+const FTS_AU_WHEN: &str = "WHEN OLD.text IS NOT NEW.text OR OLD.sender_name IS NOT NEW.sender_name";
+
+/// `CREATE TRIGGER` for `messages_fts_au`, shared by the first creation and the upgrade.
+fn fts_au_trigger_sql() -> String {
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text, sender_name ON messages
+         {FTS_AU_WHEN} BEGIN
+             DELETE FROM {FTS_TABLE} WHERE rowid = OLD.rowid;
+             INSERT INTO {FTS_TABLE}(rowid, body, sender)
+             VALUES (NEW.rowid, {body_new}, {sender_new});
+         END;",
+        body_new = fts_fold_sql("NEW.text"),
+        sender_new = fts_fold_sql("NEW.sender_name"),
+    )
+}
+
+/// SQL expression folding `đ`/`Đ` to `d` (the FTS5 `unicode61` tokenizer strips every other
+/// Vietnamese diacritic itself but treats `đ` as a distinct letter).
+fn fts_fold_sql(column: &str) -> String {
+    format!("replace(replace(COALESCE({column}, ''), 'đ', 'd'), 'Đ', 'd')")
+}
+
+/// Build an FTS5 `MATCH` expression from free text: every alphanumeric token becomes a quoted
+/// prefix term (`"tok"*`), all ANDed. `đ`/`Đ` fold to `d` to mirror [`fts_fold_sql`].
+/// With `column`, terms are restricted to that FTS column. Returns `None` when no token remains.
+pub fn fts_match_expression(query: &str, column: Option<&str>) -> Option<String> {
+    let folded: String = query
+        .chars()
+        .map(|c| if c == 'đ' || c == 'Đ' { 'd' } else { c })
+        .collect();
+    let terms: Vec<String> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+    let joined = terms.join(" AND ");
+    Some(match column {
+        Some(col) => format!("{col} : ({joined})"),
+        None => joined,
+    })
+}
+
+fn stored_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+    let is_outgoing_num: i64 = row.get(7)?;
+    Ok(StoredMessage {
+        msg_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        sender_id: row.get(2).unwrap_or_default(),
+        sender_name: row.get(3).unwrap_or_default(),
+        text: row.get(4).unwrap_or_default(),
+        msg_type: row.get(5).unwrap_or_default(),
+        ts: row.get(6)?,
+        is_outgoing: is_outgoing_num != 0,
+        raw_json: row.get(8).unwrap_or_default(),
+    })
+}
 
 #[derive(Deserialize)]
 struct ImportedSnapshotMessage {
@@ -247,6 +367,37 @@ fn is_canonical_server_msg_id(id: &str) -> bool {
         && id != "0"
         && id.bytes().all(|b| b.is_ascii_digit())
         && !is_epoch_ms_client_id(id)
+}
+
+/// Hydration rule: the stored row `cm` is the message `existing` already in the thread.
+///
+/// Same storage id, a client-id link (`cli == cli`, `id == cli`, `id == "out_" + cli`,
+/// `cli == id`), or the same trimmed text, direction and send time when
+/// [`can_hydrate_match_by_content`] allows a content match.
+pub fn hydrate_row_matches(existing: &ChatMessage, cm: &ChatMessage) -> bool {
+    let same_storage_id = !cm.id.is_empty() && existing.storage_message_id() == cm.id;
+    let cli = cm.client_message_id.as_str();
+    let match_cli = (!cli.is_empty()
+        && (existing.client_message_id == cli
+            || existing.id == cli
+            || existing.id.strip_prefix("out_") == Some(cli)))
+        || (!existing.client_message_id.is_empty() && existing.client_message_id == cm.id);
+    same_storage_id
+        || match_cli
+        || (existing.is_outgoing == cm.is_outgoing
+            && crate::hydrate_match::hydrate_ts_close(existing.ts, cm.ts)
+            && existing.text.trim() == cm.text.trim()
+            && can_hydrate_match_by_content(existing, cm))
+}
+
+/// Hydration rule for an expiry tombstone row: same storage id, or the same text, direction
+/// and send time when [`can_hydrate_match_by_content`] allows a content match.
+pub fn hydrate_tombstone_matches(existing: &ChatMessage, cm: &ChatMessage) -> bool {
+    (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
+        || (existing.is_outgoing == cm.is_outgoing
+            && crate::hydrate_match::hydrate_ts_close(existing.ts, cm.ts)
+            && existing.text == cm.text
+            && can_hydrate_match_by_content(existing, cm))
 }
 
 /// Returns `true` when two messages can safely match by content + 5s window during hydration.
@@ -329,6 +480,7 @@ fn is_placeholder_sender_label(s: &str) -> bool {
         || trimmed.starts_with("Hội thoại ")
         || trimmed.starts_with("Người dùng ")
         || trimmed.bytes().all(|b| b.is_ascii_digit())
+        || crate::sync_proto::is_opaque_global_sender_id(trimmed)
 }
 
 fn json_link_url(raw_json: &str) -> String {
@@ -375,7 +527,11 @@ fn should_upgrade_oa_card(
             && existing.is_some_and(|e| e.description != incoming.description))
 }
 
-fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> String {
+fn merge_raw_json_preserving_oa_card(
+    existing_raw: &str,
+    incoming_raw: &str,
+    preserve_local_flags: bool,
+) -> String {
     let Ok(mut incoming_obj) =
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(incoming_raw.trim())
     else {
@@ -399,6 +555,52 @@ fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> 
                 .filter(|v| !v.is_null() && !v.as_str().is_some_and(str::is_empty))
             {
                 incoming_obj.insert(key.into(), val.clone());
+            }
+        }
+    }
+    if incoming_obj
+        .get("text_effect")
+        .is_none_or(|v| v.is_null())
+    {
+        if let Some(val) = existing_obj.get("text_effect").filter(|v| v.is_object()) {
+            incoming_obj.insert("text_effect".into(), val.clone());
+        }
+    }
+    if preserve_local_flags {
+        for flag_key in ["is_starred", "is_pinned", "is_edited"] {
+            if !incoming_obj.contains_key(flag_key) {
+                if let Some(val) = existing_obj
+                    .get(flag_key)
+                    .filter(|v| v.as_bool() == Some(true))
+                {
+                    incoming_obj.insert(flag_key.into(), val.clone());
+                }
+            }
+        }
+        if incoming_obj
+            .get("board_topic_id")
+            .and_then(|v| v.as_str())
+            .is_none_or(str::is_empty)
+            && incoming_obj.get("is_pinned").and_then(|v| v.as_bool()) != Some(false)
+        {
+            if let Some(val) = existing_obj
+                .get("board_topic_id")
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            {
+                incoming_obj.insert("board_topic_id".into(), val.clone());
+            }
+        }
+        for arr_key in ["reactions", "reaction_summaries"] {
+            let missing_or_empty = incoming_obj
+                .get(arr_key)
+                .is_none_or(|v| v.as_array().is_none_or(Vec::is_empty));
+            if missing_or_empty {
+                if let Some(val) = existing_obj
+                    .get(arr_key)
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    incoming_obj.insert(arr_key.into(), val.clone());
+                }
             }
         }
     }
@@ -464,7 +666,7 @@ impl MessageStore {
         // Best effort: switching the journal needs a lock another writer may hold, and
         // the mode is persistent, so a later open applies it. `:memory:` stays "memory".
         let _ = conn.execute_batch(
-            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -2000; PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 400;",
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -2000; PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 400;",
         );
     }
 
@@ -503,6 +705,7 @@ impl MessageStore {
             |row| row.get(0),
         )?;
         if table_exists && user_ver >= SCHEMA_VERSION {
+            Self::ensure_fts_schema(conn);
             return Ok(());
         }
 
@@ -533,6 +736,12 @@ impl MessageStore {
                 thread_id TEXT PRIMARY KEY,
                 duration_sec INTEGER NOT NULL,
                 started_at_sec INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deleted_messages (
+                thread_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL,
+                deleted_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (thread_id, msg_id)
             );",
         )?;
         let has_snapshot_column: bool = conn.query_row(
@@ -563,8 +772,141 @@ impl MessageStore {
         if user_ver < SCHEMA_VERSION {
             Self::migrate_backup_schema(conn)?;
         }
+        Self::ensure_fts_schema(conn);
 
         Ok(())
+    }
+
+    /// Create the `messages_fts` full-text index (FTS5) and its sync triggers, then backfill it.
+    ///
+    /// The index is keyed by `messages.rowid` and stores `fts_fold_sql(text)` / sender name with the
+    /// `unicode61 remove_diacritics 2` tokenizer, so `"duong"` matches `"Đường"`. Triggers are plain
+    /// SQL and keep working on connections (or older app versions) that never call this function,
+    /// which is why `user_version` is not bumped. Failure is logged and ignored: search then falls
+    /// back to `LIKE`. `messages` must never be `VACUUM`ed without calling [`Self::rebuild_fts`],
+    /// because `VACUUM` may renumber the implicit rowids of a table with a TEXT primary key.
+    fn ensure_fts_schema(conn: &Connection) {
+        if Self::table_exists(conn, FTS_TABLE).unwrap_or(false) {
+            Self::ensure_fts_update_trigger(conn);
+            return;
+        }
+        let result = (|| -> Result<()> {
+            conn.execute_batch("SAVEPOINT ensure_messages_fts")?;
+            let created = conn.execute_batch(&format!(
+                "CREATE VIRTUAL TABLE {FTS_TABLE} USING fts5(
+                     body, sender, tokenize = 'unicode61 remove_diacritics 2'
+                 );
+                 CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+                     INSERT INTO {FTS_TABLE}(rowid, body, sender)
+                     VALUES (NEW.rowid, {body_new}, {sender_new});
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+                     DELETE FROM {FTS_TABLE} WHERE rowid = OLD.rowid;
+                 END;
+                 {au_trigger}
+                 INSERT INTO {FTS_TABLE}(rowid, body, sender)
+                     SELECT rowid, {body_m}, {sender_m} FROM messages;",
+                body_new = fts_fold_sql("NEW.text"),
+                sender_new = fts_fold_sql("NEW.sender_name"),
+                au_trigger = fts_au_trigger_sql(),
+                body_m = fts_fold_sql("text"),
+                sender_m = fts_fold_sql("sender_name"),
+            ));
+            match created {
+                Ok(()) => conn.execute_batch("RELEASE ensure_messages_fts")?,
+                Err(error) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO ensure_messages_fts; RELEASE ensure_messages_fts",
+                    );
+                    return Err(error.into());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            crate::logger::log_error("store::fts", &format!("FTS5 index unavailable: {error}"));
+        }
+    }
+
+    /// Replace a `messages_fts_au` trigger created before [`FTS_AU_WHEN`] existed. The trigger keeps
+    /// its name, so an older app version neither duplicates nor recreates it; no data is rewritten,
+    /// which is why `user_version` is not bumped. A missing trigger is left alone. Failure (for
+    /// example a busy writer on another connection) is logged and retried on the next open.
+    fn ensure_fts_update_trigger(conn: &Connection) {
+        use rusqlite::OptionalExtension;
+        let result = (|| -> Result<()> {
+            conn.execute_batch("SAVEPOINT ensure_messages_fts_au")?;
+            let swapped = (|| -> Result<()> {
+                let sql: Option<String> = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_fts_au'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if sql.is_some_and(|sql| !sql.contains(FTS_AU_WHEN)) {
+                    conn.execute_batch(&format!(
+                        "DROP TRIGGER messages_fts_au; {}",
+                        fts_au_trigger_sql()
+                    ))?;
+                }
+                Ok(())
+            })();
+            match swapped {
+                Ok(()) => conn.execute_batch("RELEASE ensure_messages_fts_au")?,
+                Err(error) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO ensure_messages_fts_au; RELEASE ensure_messages_fts_au",
+                    );
+                    return Err(error);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            crate::logger::log_error(
+                "store::fts",
+                &format!("FTS update trigger not upgraded: {error}"),
+            );
+        }
+    }
+
+    /// Whether the `messages_fts` index exists on this connection's database.
+    pub fn has_fts_index(&self) -> bool {
+        Self::table_exists(&self.conn, FTS_TABLE).unwrap_or(false)
+    }
+
+    /// Drop and repopulate `messages_fts` from `messages` (e.g. after a `VACUUM`).
+    ///
+    /// # Errors
+    /// Returns an error if the index is missing or the rebuild statement fails.
+    pub fn rebuild_fts(&self) -> Result<()> {
+        if !self.has_fts_index() {
+            anyhow::bail!("Chưa có chỉ mục tìm kiếm FTS5");
+        }
+        self.conn.execute_batch(&format!(
+            "SAVEPOINT rebuild_messages_fts;
+             DELETE FROM {FTS_TABLE};
+             INSERT INTO {FTS_TABLE}(rowid, body, sender)
+                 SELECT rowid, {body}, {sender} FROM messages;
+             RELEASE rebuild_messages_fts;",
+            body = fts_fold_sql("text"),
+            sender = fts_fold_sql("sender_name"),
+        ))?;
+        Ok(())
+    }
+
+    /// Run an FTS5 `MATCH` and return matching messages, newest first.
+    fn search_fts(&self, match_expr: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM messages
+             WHERE rowid IN (SELECT rowid FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH ?1)
+             ORDER BY ts DESC
+             LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![match_expr, limit as i64], stored_message_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     pub(crate) fn open_for_backup_account(uin: &str) -> Result<Self> {
@@ -650,6 +992,16 @@ impl MessageStore {
             }
             if version < 9 {
                 Self::migrate_v9_canonical_group_thread_ids(conn)?;
+            }
+            if version < 10 {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS deleted_messages (
+                        thread_id TEXT NOT NULL,
+                        msg_id TEXT NOT NULL,
+                        deleted_at INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (thread_id, msg_id)
+                    );",
+                )?;
             }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
@@ -814,7 +1166,7 @@ impl MessageStore {
                         merged_raw = dup.raw_json.clone();
                         srv_dirty = true;
                     } else if !merged_raw.trim().is_empty() && !dup.raw_json.trim().is_empty() {
-                        let combined = merge_raw_json_preserving_oa_card(&dup.raw_json, &merged_raw);
+                        let combined = merge_raw_json_preserving_oa_card(&dup.raw_json, &merged_raw, true);
                         if combined != merged_raw {
                             merged_raw = combined;
                             srv_dirty = true;
@@ -2265,6 +2617,27 @@ impl MessageStore {
     /// Query SQLite messages với operators: from:, in:, has:link|file|image|voice,
     /// before:/after: (YYYY-MM-DD), is:starred|pinned, "cụm chính xác", #hashtag.
     pub fn search_messages_advanced(&self, query: &crate::store::SearchQuery, limit: usize) -> Result<Vec<StoredMessage>> {
+        // Free words go through FTS5 when indexed; an empty FTS result retries with substring LIKE.
+        let fts_words = if query.words.is_empty() || !self.has_fts_index() {
+            None
+        } else {
+            fts_match_expression(&query.words.join(" "), Some("body"))
+        };
+        if let Some(expr) = fts_words.as_deref() {
+            let hits = self.search_messages_advanced_inner(query, limit, Some(expr))?;
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+        }
+        self.search_messages_advanced_inner(query, limit, None)
+    }
+
+    fn search_messages_advanced_inner(
+        &self,
+        query: &crate::store::SearchQuery,
+        limit: usize,
+        fts_words: Option<&str>,
+    ) -> Result<Vec<StoredMessage>> {
         let mut sql = String::from(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json FROM messages WHERE 1 = 1",
         );
@@ -2310,9 +2683,16 @@ impl MessageStore {
             sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
             args.push(P::S(like(&format!("#{tag}"))));
         }
-        for w in &query.words {
-            sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
-            args.push(P::S(like(w)));
+        if let Some(expr) = fts_words {
+            sql.push_str(&format!(
+                " AND rowid IN (SELECT rowid FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH ?)"
+            ));
+            args.push(P::S(expr.to_owned()));
+        } else {
+            for w in &query.words {
+                sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
+                args.push(P::S(like(w)));
+            }
         }
         sql.push_str(" ORDER BY ts DESC LIMIT ?");
         args.push(P::I(limit as i64));
@@ -2515,11 +2895,30 @@ impl MessageStore {
     /// original row — otherwise the sweep re-persists expiry every 2s tick and a
     /// restart restores the original content from the stale row (gui.rs:1908).
     pub fn upsert_message(&mut self, msg: &StoredMessage) -> Result<bool> {
-        Self::upsert_message_on_conn(&self.conn, msg)
+        Self::upsert_message_on_conn(&self.conn, msg, true)
+    }
+
+    fn extract_incoming_cli_msg_id(msg: &StoredMessage) -> String {
+        let from_json = extract_cli_msg_id(&msg.raw_json);
+        if !from_json.is_empty() {
+            from_json
+        } else if is_epoch_ms_client_id(&msg.msg_id) {
+            msg.msg_id.clone()
+        } else {
+            msg.msg_id
+                .strip_prefix("out_")
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or("")
+                .to_string()
+        }
     }
 
     /// Upsert a single message directly on a `Connection` or `Transaction`.
-    fn upsert_message_on_conn(conn: &Connection, msg: &StoredMessage) -> Result<bool> {
+    fn upsert_message_on_conn(
+        conn: &Connection,
+        msg: &StoredMessage,
+        preserve_local_flags: bool,
+    ) -> Result<bool> {
         use rusqlite::OptionalExtension;
 
         let canonical_tid = Self::prefixed_numeric_group_id(&msg.thread_id);
@@ -2537,20 +2936,11 @@ impl MessageStore {
             && (trimmed == "[Tin nhắn đã thu hồi]"
                 || msg.msg_type == "chat.undo"
                 || msg.msg_type == "undo");
-        let incoming_cli = {
-            let from_json = extract_cli_msg_id(&msg.raw_json);
-            if !from_json.is_empty() {
-                from_json
-            } else if is_epoch_ms_client_id(&msg.msg_id) {
-                msg.msg_id.clone()
-            } else {
-                msg.msg_id
-                    .strip_prefix("out_")
-                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                    .unwrap_or("")
-                    .to_string()
-            }
-        };
+        let incoming_cli = Self::extract_incoming_cli_msg_id(msg);
+
+        if Self::is_message_deleted_on_conn(conn, thread_id, &msg.msg_id, &incoming_cli)? {
+            return Ok(false);
+        }
 
         let mut target_msg_id = msg.msg_id.clone();
         let same_thread_exact: Option<String> = conn
@@ -2721,7 +3111,7 @@ impl MessageStore {
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
                     params![&target_msg_id, thread_id],
                 )?;
-            } else if !msg.raw_json.is_empty() {
+            } else if !msg.raw_json.is_empty() || !preserve_local_flags {
                 let existing_raw = conn
                     .query_row(
                         "SELECT COALESCE(raw_json, '') FROM messages
@@ -2731,7 +3121,16 @@ impl MessageStore {
                     )
                     .optional()?
                     .unwrap_or_default();
-                let merged_raw = merge_raw_json_preserving_oa_card(&existing_raw, &msg.raw_json);
+                let incoming_raw = if msg.raw_json.is_empty() {
+                    "{}"
+                } else {
+                    msg.raw_json.as_str()
+                };
+                let merged_raw = merge_raw_json_preserving_oa_card(
+                    &existing_raw,
+                    incoming_raw,
+                    preserve_local_flags,
+                );
                 conn.execute(
                     "UPDATE messages
                      SET raw_json = CASE
@@ -2804,6 +3203,63 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    fn is_message_deleted_on_conn(
+        conn: &Connection,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+    ) -> Result<bool> {
+        let restored = restored_message_id(thread_id, msg_id);
+        let cli_opt = (!cli_msg_id.is_empty()).then_some(cli_msg_id);
+        let out_cli_opt = cli_opt.map(|c| format!("out_{c}"));
+        let deleted: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM deleted_messages
+                 WHERE thread_id = ?1
+                   AND msg_id IN (?2, ?3, ?4, ?5)
+             )",
+            params![thread_id, msg_id, restored, cli_opt, out_cli_opt],
+            |r| r.get(0),
+        )?;
+        Ok(deleted)
+    }
+
+    fn record_deleted_message_ids(
+        conn: &Connection,
+        thread_id: &str,
+        ids: impl IntoIterator<Item = String>,
+        deleted_at: i64,
+    ) -> Result<()> {
+        for raw in ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO deleted_messages (thread_id, msg_id, deleted_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![thread_id, trimmed, deleted_at],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_message_ids_for_tombstone(
+        conn: &Connection,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut ids = Vec::new();
+        for (mid, cid) in rows.flatten() {
+            ids.push(mid);
+            ids.push(cid);
+        }
+        Ok(ids)
+    }
+
     /// Delete a message from local SQLite when the user chooses to delete it for themselves.
     ///
     /// # Errors
@@ -2812,17 +3268,57 @@ impl MessageStore {
         if thread_id.is_empty() {
             return Ok(());
         }
-        if !msg_id.trim().is_empty() {
-            // A pending action can name the original ID while SQLite stores its restored alias.
-            self.conn.execute(
-                "DELETE FROM messages WHERE thread_id = ?1 AND msg_id IN (?2, ?3)",
-                params![thread_id, msg_id, restored_message_id(thread_id, msg_id)],
-            )?;
-        } else if ts > 0 {
-            self.conn.execute(
-                "DELETE FROM messages WHERE thread_id = ?1 AND ts = ?2",
-                params![thread_id, ts],
-            )?;
+        let canonical_tid = Self::prefixed_numeric_group_id(thread_id);
+        let tid = canonical_tid.as_deref().unwrap_or(thread_id);
+        let now = crate::login::unix_now() as i64;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            if !msg_id.trim().is_empty() {
+                let restored = restored_message_id(tid, msg_id);
+                let bare_cli = msg_id
+                    .strip_prefix("out_")
+                    .unwrap_or(msg_id)
+                    .trim();
+                let mut ids = Self::collect_message_ids_for_tombstone(
+                    &self.conn,
+                    "SELECT msg_id, COALESCE(cli_msg_id, '') FROM messages
+                     WHERE thread_id = ?1
+                       AND (msg_id IN (?2, ?3) OR (?4 != '' AND cli_msg_id = ?4))",
+                    params![tid, msg_id, &restored, bare_cli],
+                )?;
+                ids.push(msg_id.to_owned());
+                ids.push(restored.clone());
+                if !bare_cli.is_empty() {
+                    ids.push(bare_cli.to_owned());
+                }
+                Self::record_deleted_message_ids(&self.conn, tid, ids, now)?;
+                self.conn.execute(
+                    "DELETE FROM messages
+                     WHERE thread_id = ?1
+                       AND (msg_id IN (?2, ?3) OR (?4 != '' AND cli_msg_id = ?4))",
+                    params![tid, msg_id, restored, bare_cli],
+                )?;
+            } else if ts > 0 {
+                let ids = Self::collect_message_ids_for_tombstone(
+                    &self.conn,
+                    "SELECT msg_id, COALESCE(cli_msg_id, '') FROM messages
+                     WHERE thread_id = ?1 AND ts = ?2",
+                    params![tid, ts],
+                )?;
+                Self::record_deleted_message_ids(&self.conn, tid, ids, now)?;
+                self.conn.execute(
+                    "DELETE FROM messages WHERE thread_id = ?1 AND ts = ?2",
+                    params![tid, ts],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -2849,31 +3345,67 @@ impl MessageStore {
         if thread_id.is_empty() {
             return Ok(());
         }
-        self.conn.execute(
-            "DELETE FROM messages WHERE thread_id = ?1",
-            params![thread_id],
-        )?;
-        self.conn.execute(
-            "DELETE FROM threads WHERE thread_id = ?1",
-            params![thread_id],
-        )?;
-        // Group Workspace: thread mất thì ghi chú + từ khóa theo dõi cũng mất.
-        let _ = self.conn.execute(
-            "DELETE FROM group_notes WHERE thread_id = ?1",
-            params![thread_id],
-        );
-        let _ = self.conn.execute(
-            "DELETE FROM group_watch WHERE thread_id = ?1",
-            params![thread_id],
-        );
+        let canonical_tid = Self::prefixed_numeric_group_id(thread_id);
+        let tid = canonical_tid.as_deref().unwrap_or(thread_id);
+        let now = crate::login::unix_now() as i64;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO deleted_messages (thread_id, msg_id, deleted_at)
+                 SELECT thread_id, msg_id, ?2 FROM messages
+                 WHERE thread_id = ?1 AND COALESCE(msg_id, '') != ''",
+                params![tid, now],
+            )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO deleted_messages (thread_id, msg_id, deleted_at)
+                 SELECT thread_id, cli_msg_id, ?2 FROM messages
+                 WHERE thread_id = ?1 AND COALESCE(cli_msg_id, '') != ''",
+                params![tid, now],
+            )?;
+            self.conn.execute(
+                "DELETE FROM messages WHERE thread_id = ?1",
+                params![tid],
+            )?;
+            self.conn.execute(
+                "DELETE FROM threads WHERE thread_id = ?1",
+                params![tid],
+            )?;
+            let _ = self.conn.execute(
+                "DELETE FROM group_notes WHERE thread_id = ?1",
+                params![tid],
+            );
+            let _ = self.conn.execute(
+                "DELETE FROM group_watch WHERE thread_id = ?1",
+                params![tid],
+            );
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
-    /// Search messages across all threads by keyword (case-insensitive substring match) (#35).
+    /// Search messages across all threads by keyword (#35): FTS5 word-prefix match ignoring
+    /// diacritics when indexed, else case-insensitive substring match.
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<StoredMessage>> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(Vec::new());
+        }
+        // FTS5 first (indexed, diacritic-insensitive word-prefix match); a miss falls back to the
+        // substring `LIKE` scan so mid-word fragments keep matching as before.
+        if self.has_fts_index() {
+            if let Some(expr) = fts_match_expression(q, None) {
+                let hits = self.search_fts(&expr, limit)?;
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+            }
         }
         let pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
         let mut stmt = self.conn.prepare(
@@ -3048,6 +3580,58 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Threads with incoming messages newer than their stored read point, most recent first.
+    ///
+    /// Only threads whose `last_read_msg_id` is a known numeric server id are counted: without an
+    /// authoritative read point the unread count is unknown (see `unread::UnreadState`).
+    /// Message ids are compared numerically (length first, then lexicographically).
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_unread_threads(&self, limit: usize) -> Result<Vec<UnreadThreadSummary>> {
+        let mut stmt = self.conn.prepare(unread_threads_sql!("", "?1"))?;
+        let rows = stmt.query_map(params![limit as i64], unread_summary_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// The [`Self::list_unread_threads`] entry of `thread_id` alone, whatever its rank among the
+    /// other unread threads; `None` when it has no unread incoming message (or no read point).
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn unread_thread(&self, thread_id: &str) -> Result<Option<UnreadThreadSummary>> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                unread_threads_sql!("AND t.thread_id = ?1 AND m.thread_id = ?1", "1"),
+                params![thread_id],
+                unread_summary_from_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Newest stored message with a numeric server id in `thread_id`, as `(msg_id, is_group)`.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn latest_server_message(&self, thread_id: &str) -> Result<Option<(String, bool)>> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                "SELECT m.msg_id,
+                        COALESCE((SELECT is_group FROM threads WHERE thread_id = m.thread_id), 0)
+                 FROM messages m
+                 WHERE m.thread_id = ?1 AND m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*'
+                 ORDER BY m.ts DESC, length(m.msg_id) DESC, m.msg_id DESC
+                 LIMIT 1",
+                params![thread_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Lưu cấu hình vanish 1 thread vào bảng phụ `thread_vanish` (persist + load restart).
     pub fn upsert_thread_vanish(
         &mut self,
@@ -3112,7 +3696,7 @@ impl MessageStore {
         }
         let mut inserted = 0usize;
         for msg in messages {
-            if Self::upsert_message_on_conn(&tx, msg)? {
+            if Self::upsert_message_on_conn(&tx, msg, true)? {
                 inserted += 1;
             }
         }
@@ -3814,6 +4398,7 @@ impl MessageStore {
         }
         let saved_msgs = self.messages_for(&t.id, limit_per_thread)?;
         let raw_rows = saved_msgs.len();
+        let mut match_index = crate::hydrate_match::HydrateMatchIndex::new(&t.messages);
         for sm in saved_msgs {
                 let time = if sm.ts > 0 {
                     crate::clock::message_time(sm.ts)
@@ -3845,6 +4430,7 @@ impl MessageStore {
                 let mut reactions = Vec::new();
                 let mut reaction_summaries = Vec::new();
                 let mut is_pinned = false;
+                let mut board_topic_id = String::new();
                 let mut is_starred = false;
                 let mut is_edited = false;
                 let mut link_url = None;
@@ -3857,6 +4443,8 @@ impl MessageStore {
                 let mut oa_card: Option<crate::chat::OaRichCard> = None;
                 let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
                 let mut media_size: Option<[u32; 2]> = None;
+                let mut text_effect: Option<crate::chat::TextEffect> = None;
+                let mut voice_duration: Option<serde_json::Value> = None;
                 if !sm.raw_json.is_empty() {
                     // Expiry tombstone (`{"vanished":true}`): authoritative —
                     // keep the tombstone text, restore NO metadata, and never
@@ -3884,16 +4472,12 @@ impl MessageStore {
                             ts: sm.ts,
                             ..Default::default()
                         };
-                        if let Some(existing) = t.messages.iter_mut().find(|existing| {
-                            (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
-                                || (can_hydrate_match_by_content(existing, &cm)
-                                    && existing.text == cm.text
-                                    && existing.is_outgoing == cm.is_outgoing
-                                    && (existing.ts == cm.ts
-                                        || (existing.ts != 0
-                                            && cm.ts != 0
-                                            && (existing.ts - cm.ts).abs() < 5000)))
-                        }) {
+                        let found = match_index.first_match(&t.messages, &cm, |existing| {
+                            hydrate_tombstone_matches(existing, &cm)
+                        });
+                        if let Some((pos, existing)) =
+                            found.and_then(|pos| t.messages.get_mut(pos).map(|m| (pos, m)))
+                        {
                             existing.text = cm.text.clone();
                             existing.translation = None;
                             existing.link_url = None;
@@ -3907,10 +4491,13 @@ impl MessageStore {
                             existing.location = None;
                             existing.media_group = None;
                             existing.media_size = None;
+                            existing.text_effect = None;
                             existing.sticker_id = None;
                             existing.sticker_cate_id = None;
                             existing.sticker_type = None;
+                            match_index.insert(pos, existing);
                         } else {
+                            match_index.insert(t.messages.len(), &cm);
                             t.messages.push(cm);
                             loaded_count += 1;
                         }
@@ -3971,6 +4558,11 @@ impl MessageStore {
                             .get("is_pinned")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        board_topic_id = val
+                            .get("board_topic_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
                         is_starred = val
                             .get("is_starred")
                             .and_then(|v| v.as_bool())
@@ -3979,6 +4571,10 @@ impl MessageStore {
                             .get("is_edited")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        text_effect = val
+                            .get("text_effect")
+                            .and_then(|v| serde_json::from_value::<crate::chat::TextEffect>(v.clone()).ok())
+                            .filter(|fx| !fx.is_empty());
                         link_url = val
                             .get("link_url")
                             .and_then(|v| v.as_str())
@@ -4012,6 +4608,10 @@ impl MessageStore {
                         media_size = val
                             .get("media_size")
                             .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        voice_duration = val
+                            .get("duration")
+                            .or_else(|| val.get("duration_ms"))
+                            .cloned();
                         let is_location_tombstone =
                             crate::chat::is_location_tombstone_text(&sm.text);
                         if !is_location_tombstone {
@@ -4080,6 +4680,49 @@ impl MessageStore {
                         link_title = None;
                         link_desc = None;
                     }
+                } else if sm.msg_type == "chat.voice"
+                    || link_src.as_deref() == Some("Thoại Zalo")
+                    || link_url
+                        .as_deref()
+                        .is_some_and(crate::chat::is_zalo_voice_cdn_url)
+                {
+                    link_src = Some("Thoại Zalo".to_string());
+                    final_kind = crate::message_model::MessageKind::Voice;
+                    link_thumb = None;
+                    let trimmed_t = final_text.trim();
+                    if trimmed_t.is_empty()
+                        || trimmed_t.starts_with("http://")
+                        || trimmed_t.starts_with("https://")
+                    {
+                        final_text = "[Tin nhắn thoại]".to_string();
+                    }
+                    let dur_secs = voice_duration.as_ref().and_then(|dv| {
+                        let raw = match dv {
+                            serde_json::Value::Number(n) => {
+                                n.as_u64().or_else(|| n.as_f64().map(|f| f.round() as u64))
+                            }
+                            serde_json::Value::String(s) => {
+                                s.trim().parse::<f64>().ok().map(|f| f.round() as u64)
+                            }
+                            _ => None,
+                        }?;
+                        let secs = if raw > 600 { raw / 1000 } else { raw };
+                        (secs > 0).then_some(secs)
+                    });
+                    let title_needs_clean = link_title.as_deref().is_none_or(|tt| {
+                        let clean = tt.trim();
+                        clean.is_empty()
+                            || clean == "Video"
+                            || (dur_secs.is_some() && clean == "Tin nhắn thoại")
+                            || clean.starts_with("http://")
+                            || clean.starts_with("https://")
+                    });
+                    if title_needs_clean {
+                        link_title = Some(match dur_secs {
+                            Some(s) => format!("Tin nhắn thoại ({:02}:{:02})", s / 60, s % 60),
+                            None => "Tin nhắn thoại".to_string(),
+                        });
+                    }
                 } else if is_video_url || link_src.as_deref() == Some("Video Zalo") {
                     link_src = Some("Video Zalo".to_string());
                     link_title = Some("Video".to_string());
@@ -4100,12 +4743,30 @@ impl MessageStore {
                 });
                 let sender_resolved = if !sm.sender_name.is_empty() && !is_placeholder_sender_label(&sm.sender_name) {
                     sm.sender_name
+                } else if t.is_group && !sm.is_outgoing {
+                    t.presentation
+                        .members
+                        .iter()
+                        .find(|m| m.id == sm.sender_id && !is_placeholder_sender_label(&m.name))
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| {
+                            if !sm.sender_name.is_empty() {
+                                sm.sender_name
+                            } else {
+                                sm.sender_id.clone()
+                            }
+                        })
                 } else if !t.is_group && !sm.is_outgoing && !t.name.trim().is_empty() && !crate::chat::is_placeholder_thread_name(&t.name, &t.id) {
                     t.name.clone()
                 } else if !sm.sender_name.is_empty() {
                     sm.sender_name
                 } else {
-                    sm.sender_id
+                    sm.sender_id.clone()
+                };
+                let numeric_sender_id = {
+                    let s = sm.sender_id.trim();
+                    (!s.is_empty() && s != "0" && s.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| s.to_string())
                 };
                 let mut cm = ChatMessage {
                     id: sm.msg_id,
@@ -4131,6 +4792,7 @@ impl MessageStore {
                     reactions,
                     reaction_summaries,
                     is_pinned,
+                    board_topic_id,
                     is_starred,
                     edited: is_edited,
                     link_url,
@@ -4143,12 +4805,25 @@ impl MessageStore {
                     oa_card,
                     media_group,
                     media_size,
+                    text_effect,
 
                     ..snapshot.unwrap_or_default()
                 };
+                if cm.kind == crate::message_model::MessageKind::Voice
+                    && cm.history_source.is_none()
+                {
+                    if let Some(dur) = voice_duration {
+                        cm.history_source = Some(serde_json::json!({ "duration": dur }));
+                    }
+                }
                 if let Some(wire) = backup_wire {
                     cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
                     cm.backup_local_id = Some(cm.id.clone());
+                }
+                if cm.wire_ref.sender.is_none() {
+                    if let Some(sid) = numeric_sender_id {
+                        cm.wire_ref.sender = Some(serde_json::Value::String(sid));
+                    }
                 }
                 let outgoing_recalled = cm.is_outgoing
                     && (matches!(sm.msg_type.as_str(), "chat.undo" | "undo")
@@ -4162,26 +4837,19 @@ impl MessageStore {
                 )? {
                     cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
                 }
-                if let Some(existing) = t.messages.iter_mut().find(|existing| {
-                    let can_match_by_content = can_hydrate_match_by_content(existing, &cm);
-                    let match_cli = (!cm.client_message_id.is_empty()
-                        && (existing.client_message_id == cm.client_message_id
-                            || existing.id == cm.client_message_id
-                            || existing.id == format!("out_{}", cm.client_message_id)))
-                        || (!existing.client_message_id.is_empty()
-                            && existing.client_message_id == cm.id);
-                    (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
-                        || match_cli
-                        || (can_match_by_content
-                            && existing.text.trim() == cm.text.trim()
-                            && existing.is_outgoing == cm.is_outgoing
-                            && (existing.ts == cm.ts
-                                || (existing.ts != 0
-                                    && cm.ts != 0
-                                    && (existing.ts - cm.ts).abs() < 5000)))
-                }) {
+                let found = match_index
+                    .first_match(&t.messages, &cm, |existing| hydrate_row_matches(existing, &cm));
+                if let Some((pos, existing)) =
+                    found.and_then(|pos| t.messages.get_mut(pos).map(|m| (pos, m)))
+                {
                     if !cm.client_message_id.is_empty() && existing.client_message_id.is_empty() {
                         existing.client_message_id = cm.client_message_id.clone();
+                    }
+                    if should_upgrade_sender_name(&existing.sender, &cm.sender, cm.is_outgoing) {
+                        existing.sender = cm.sender.clone();
+                    }
+                    if existing.wire_ref.sender.is_none() && cm.wire_ref.sender.is_some() {
+                        existing.wire_ref.sender = cm.wire_ref.sender.clone();
                     }
                     if is_canonical_server_msg_id(&cm.id) && !is_canonical_server_msg_id(&existing.id) && !existing.is_restored() {
                         existing.id = cm.id.clone();
@@ -4295,6 +4963,9 @@ impl MessageStore {
                         existing.reaction_summaries = cm.reaction_summaries;
                     }
                     existing.is_pinned = existing.is_pinned || cm.is_pinned;
+                    if existing.board_topic_id.is_empty() && !cm.board_topic_id.is_empty() {
+                        existing.board_topic_id = cm.board_topic_id;
+                    }
                     existing.is_starred = existing.is_starred || cm.is_starred;
                     existing.edited = existing.edited || cm.edited;
                     if existing.media_size.is_none() {
@@ -4303,7 +4974,12 @@ impl MessageStore {
                     if existing.media_group.is_none() {
                         existing.media_group = cm.media_group;
                     }
+                    if existing.text_effect.is_none() {
+                        existing.text_effect = cm.text_effect;
+                    }
+                    match_index.insert(pos, existing);
                 } else {
+                    match_index.insert(t.messages.len(), &cm);
                     t.messages.push(cm);
                     loaded_count += 1;
                 }
@@ -4318,6 +4994,126 @@ impl MessageStore {
             }
         }
         Ok((raw_rows, loaded_count))
+    }
+
+    /// Collect unresolved base32 `globalNoisedId` strings stored in `messages.sender_id` or `messages.sender_name`.
+    pub fn collect_unresolved_global_sender_ids(&self) -> Result<Vec<String>> {
+        let mut seen = std::collections::BTreeSet::new();
+        for sql in [
+            "SELECT DISTINCT sender_id FROM messages WHERE length(COALESCE(sender_id, '')) >= 20",
+            "SELECT DISTINCT sender_name FROM messages WHERE length(COALESCE(sender_name, '')) >= 20",
+        ] {
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                let trimmed = raw.trim();
+                if crate::sync_proto::is_opaque_global_sender_id(trimmed) {
+                    seen.insert(trimmed.to_string());
+                }
+            }
+        }
+        Ok(seen.into_iter().collect())
+    }
+
+    /// Collect distinct numeric incoming group `sender_id`s whose stored `sender_name` is missing or a placeholder.
+    pub fn collect_unnamed_group_sender_uids(&self, limit: usize) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT m.sender_id, COALESCE(m.sender_name, '')
+             FROM messages m
+             INNER JOIN threads t ON m.thread_id = t.thread_id
+             WHERE t.is_group = 1 AND COALESCE(m.is_outgoing, 0) = 0",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let sid: String = row.get(0)?;
+            let sname: String = row.get(1)?;
+            let sid_t = sid.trim();
+            if sid_t.is_empty() || sid_t == "0" || !sid_t.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if is_placeholder_sender_label(&sname) && seen.insert(sid_t.to_string()) {
+                out.push(sid_t.to_string());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rewrite decrypted `globalNoisedId` senders and missing group member display names in SQLite.
+    /// Returns the sorted list of affected `thread_id` values.
+    pub fn repair_global_sender_identities(
+        &mut self,
+        gid_to_uid: &std::collections::HashMap<String, String>,
+        uid_to_name: &std::collections::HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut affected = std::collections::BTreeSet::new();
+        {
+            let mut q_gid_threads =
+                tx.prepare("SELECT DISTINCT thread_id FROM messages WHERE sender_id = ?1 OR sender_name = ?1")?;
+            let mut u_sid = tx.prepare("UPDATE messages SET sender_id = ?2 WHERE sender_id = ?1")?;
+            let mut u_clear_gid_name =
+                tx.prepare("UPDATE messages SET sender_name = '' WHERE sender_name = ?1")?;
+            for (gid, uid) in gid_to_uid {
+                let g_t = gid.trim();
+                let u_t = uid.trim();
+                if g_t.is_empty()
+                    || u_t.is_empty()
+                    || u_t == "0"
+                    || !u_t.bytes().all(|b| b.is_ascii_digit())
+                {
+                    continue;
+                }
+                let mut rows = q_gid_threads.query([g_t])?;
+                while let Some(r) = rows.next()? {
+                    affected.insert(r.get::<_, String>(0)?);
+                }
+                drop(rows);
+                u_sid.execute(params![g_t, u_t])?;
+                u_clear_gid_name.execute(params![g_t])?;
+            }
+        }
+        {
+            let mut q_uid_rows = tx.prepare(
+                "SELECT msg_id, thread_id, COALESCE(sender_name, '')
+                 FROM messages
+                 WHERE sender_id = ?1 AND COALESCE(is_outgoing, 0) = 0",
+            )?;
+            let mut u_name = tx.prepare("UPDATE messages SET sender_name = ?2 WHERE msg_id = ?1")?;
+            for (uid, name) in uid_to_name {
+                let u_t = uid.trim();
+                let n_t = name.trim();
+                if u_t.is_empty()
+                    || u_t == "0"
+                    || !u_t.bytes().all(|b| b.is_ascii_digit())
+                    || is_placeholder_sender_label(n_t)
+                {
+                    continue;
+                }
+                let mut pending = Vec::new();
+                let mut rows = q_uid_rows.query([u_t])?;
+                while let Some(r) = rows.next()? {
+                    let msg_id: String = r.get(0)?;
+                    let tid: String = r.get(1)?;
+                    let cur_name: String = r.get(2)?;
+                    if is_placeholder_sender_label(&cur_name) {
+                        pending.push((msg_id, tid));
+                    }
+                }
+                drop(rows);
+                for (msg_id, tid) in pending {
+                    u_name.execute(params![msg_id, n_t])?;
+                    affected.insert(tid);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(affected.into_iter().collect())
     }
 }
 
@@ -4353,6 +5149,7 @@ impl From<&ChatMessage> for StoredMessage {
             match m.kind {
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
+                crate::message_model::MessageKind::Voice => "chat.voice".to_string(),
                 kind if m.is_restored() => {
                     use crate::message_model::MessageKind;
                     match kind {
@@ -4401,11 +5198,21 @@ impl From<&ChatMessage> for StoredMessage {
         if m.is_pinned {
             meta.insert("is_pinned".into(), serde_json::json!(true));
         }
+        if !m.board_topic_id.is_empty() {
+            meta.insert("board_topic_id".into(), serde_json::json!(m.board_topic_id));
+        }
         if m.is_starred {
             meta.insert("is_starred".into(), serde_json::json!(true));
         }
         if m.edited {
             meta.insert("is_edited".into(), serde_json::json!(true));
+        }
+        if let Some(ref fx) = m.text_effect {
+            if !fx.is_empty() {
+                if let Ok(v) = serde_json::to_value(fx) {
+                    meta.insert("text_effect".into(), v);
+                }
+            }
         }
         if let Some(lurl) = &m.link_url {
             meta.insert("link_url".into(), serde_json::json!(lurl));
@@ -4433,6 +5240,13 @@ impl From<&ChatMessage> for StoredMessage {
         }
         if let Some(size) = &m.media_size {
             meta.insert("media_size".into(), serde_json::json!(size));
+        }
+        if m.kind == crate::message_model::MessageKind::Voice {
+            if let Some(ref hs) = m.history_source {
+                if let Some(dur) = hs.get("duration").or_else(|| hs.get("duration_ms")) {
+                    meta.insert("duration".into(), dur.clone());
+                }
+            }
         }
         let raw_json = if meta.is_empty() || crate::chat::is_vanished_message(m) {
             String::new()
@@ -4521,7 +5335,16 @@ pub fn merge_stored_read_point(unread: &mut crate::unread::UnreadState, stored: 
 
 /// Persist threads and their messages to SQLite store, returning the count of newly inserted messages.
 pub fn persist_threads(store: &mut MessageStore, threads: &[Thread]) -> Result<usize> {
-    persist_threads_in_transaction(store, threads, true)
+    persist_threads_in_transaction(store, threads, true, true)
+}
+
+/// Persist GUI-authored message deltas where local flags (`is_starred`, `is_pinned`, reactions)
+/// are authoritative and allowed to clear previous SQLite metadata.
+pub fn persist_user_message_deltas(
+    store: &mut MessageStore,
+    threads: &[Thread],
+) -> Result<usize> {
+    persist_threads_in_transaction(store, threads, true, false)
 }
 
 /// Persist received messages without touching per-thread user state.
@@ -4533,17 +5356,18 @@ pub fn persist_threads(store: &mut MessageStore, threads: &[Thread]) -> Result<u
 /// # Errors
 /// Returns an error when the transaction or any row write fails.
 pub fn persist_received_messages(store: &mut MessageStore, threads: &[Thread]) -> Result<usize> {
-    persist_threads_in_transaction(store, threads, false)
+    persist_threads_in_transaction(store, threads, false, true)
 }
 
 fn persist_threads_in_transaction(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
+    preserve_local_flags: bool,
 ) -> Result<usize> {
-    // One transaction for the whole snapshot: in autocommit every row was its own fsync.
-    store.conn.execute_batch("BEGIN")?;
-    let res = persist_threads_inner(store, threads, with_user_state);
+    // Use BEGIN IMMEDIATE so WAL honors busy_timeout instead of failing read->write upgrades.
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let res = persist_threads_inner(store, threads, with_user_state, preserve_local_flags);
     store
         .conn
         .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
@@ -4553,11 +5377,50 @@ fn persist_threads_inner(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
+    preserve_local_flags: bool,
 ) -> Result<usize> {
     let mut new_count = 0;
     for t in threads {
         if t.id.is_empty() || t.id == "0" {
             continue;
+        }
+        let mut stored_msgs = Vec::new();
+        for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
+            let mut sm = StoredMessage::from(m);
+            sm.thread_id = t.id.clone();
+            if sm.msg_id.is_empty() {
+                sm.msg_id = format!("{}_{}", t.id, sm.ts);
+            }
+            if !t.is_group
+                && !sm.is_outgoing
+                && (sm.sender_id.is_empty() || !sm.sender_id.bytes().all(|b| b.is_ascii_digit()))
+            {
+                sm.sender_id = t.id.clone();
+            }
+            if !t.is_group
+                && sm.is_outgoing
+                && !t.name.contains("Cloud của tôi")
+                && !t.name.trim().is_empty()
+                && sm.sender_name.trim() == t.name.trim()
+            {
+                sm.sender_name = "Tôi".to_string();
+            }
+            stored_msgs.push(sm);
+        }
+        if !stored_msgs.is_empty() {
+            let canonical_tid = MessageStore::prefixed_numeric_group_id(&t.id);
+            let tid: &str = canonical_tid.as_deref().unwrap_or(&t.id);
+            let mut any_live = false;
+            for sm in &stored_msgs {
+                let cli = MessageStore::extract_incoming_cli_msg_id(sm);
+                if !MessageStore::is_message_deleted_on_conn(&store.conn, tid, &sm.msg_id, &cli)? {
+                    any_live = true;
+                    break;
+                }
+            }
+            if !any_live {
+                continue;
+            }
         }
         let last_ts = t
             .messages
@@ -4580,27 +5443,8 @@ fn persist_threads_inner(
             },
         };
         store.upsert_thread_inner(&st, with_user_state, t.presentation.contact_name)?;
-        for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
-            let mut sm = StoredMessage::from(m);
-            sm.thread_id = t.id.clone();
-            if sm.msg_id.is_empty() {
-                sm.msg_id = format!("{}_{}", t.id, sm.ts);
-            }
-            if !t.is_group
-                && !sm.is_outgoing
-                && (sm.sender_id.is_empty() || !sm.sender_id.bytes().all(|b| b.is_ascii_digit()))
-            {
-                sm.sender_id = t.id.clone();
-            }
-            if !t.is_group
-                && sm.is_outgoing
-                && !t.name.contains("Cloud của tôi")
-                && !t.name.trim().is_empty()
-                && sm.sender_name.trim() == t.name.trim()
-            {
-                sm.sender_name = "Tôi".to_string();
-            }
-            if store.upsert_message(&sm)? {
+        for sm in &stored_msgs {
+            if MessageStore::upsert_message_on_conn(&store.conn, sm, preserve_local_flags)? {
                 new_count += 1;
             }
         }
@@ -5531,4 +6375,96 @@ fn import_official_zalo_pc_db(
         cipher_key,
         report,
     )
+}
+
+#[cfg(test)]
+mod voice_store_tests {
+    use super::*;
+
+    #[test]
+    fn hydrate_heals_stale_video_titled_voice_row_and_preserves_duration() {
+        let mut store = MessageStore::open(":memory:").expect("open in-memory store");
+        let seed_thread = Thread {
+            id: "3910832277430553325".into(),
+            name: "Partner".into(),
+            ..Default::default()
+        };
+        persist_threads(&mut store, &[seed_thread]).expect("seed thread");
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json, cli_msg_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                rusqlite::params![
+                    "8602726040986",
+                    "3910832277430553325",
+                    "3910832277430553325",
+                    "Partner",
+                    "https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac",
+                    "chat.voice",
+                    1_797_357_844_091_i64,
+                    0_i64,
+                    r#"{"cli_msg_id":"1797357835578","link_src":"Thoại Zalo","link_title":"Video","link_url":"https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac"}"#,
+                    "1797357835578",
+                ],
+            )
+            .expect("insert stale voice row");
+
+        let mut healed = Vec::new();
+        store
+            .hydrate_threads(&mut healed, 20)
+            .expect("hydrate stale voice row");
+        assert_eq!(healed.len(), 1);
+        let repaired = &healed[0].messages[0];
+        assert_eq!(repaired.kind, crate::message_model::MessageKind::Voice);
+        assert_eq!(repaired.text, "[Tin nhắn thoại]");
+        assert_eq!(repaired.link_title.as_deref(), Some("Tin nhắn thoại"));
+        assert_eq!(repaired.link_src.as_deref(), Some("Thoại Zalo"));
+        assert!(repaired.link_thumb.is_none());
+
+        let mut store2 = MessageStore::open(":memory:").expect("open second in-memory store");
+        let voice_with_ms = ChatMessage {
+            id: "8602726040999".into(),
+            client_message_id: "1797357845000".into(),
+            sender: "Partner".into(),
+            text: "[Tin nhắn thoại]".into(),
+            time: "01:05".into(),
+            is_outgoing: false,
+            ts: 1_797_357_845_000,
+            kind: crate::message_model::MessageKind::Voice,
+            link_url: Some(
+                "https://f2-voice-aac-dl.zdn.vn/3910832277430553325/sample.aac".into(),
+            ),
+            link_title: Some("Tin nhắn thoại".into()),
+            link_src: Some("Thoại Zalo".into()),
+            history_source: Some(serde_json::json!({ "duration": 6000 })),
+            ..Default::default()
+        };
+        let thread2 = Thread {
+            id: "3910832277430553325".into(),
+            name: "Partner".into(),
+            messages: vec![voice_with_ms],
+            ..Default::default()
+        };
+        persist_threads(&mut store2, &[thread2]).expect("persist voice with ms");
+
+        let mut hydrated2 = Vec::new();
+        store2
+            .hydrate_threads(&mut hydrated2, 20)
+            .expect("hydrate voice with ms");
+        let loaded2 = &hydrated2[0].messages[0];
+        assert_eq!(
+            loaded2
+                .history_source
+                .as_ref()
+                .and_then(|hs| hs.get("duration"))
+                .and_then(|v| v.as_u64()),
+            Some(6000)
+        );
+        assert_eq!(
+            loaded2.link_title.as_deref(),
+            Some("Tin nhắn thoại (00:06)")
+        );
+    }
 }

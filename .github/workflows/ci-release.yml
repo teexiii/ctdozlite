@@ -41,7 +41,7 @@ jobs:
       pkg_version: ${{ steps.version.outputs.pkg_version }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
@@ -93,7 +93,7 @@ jobs:
     needs: prepare
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install build dependencies
@@ -105,6 +105,8 @@ jobs:
             libgtk-3-dev
       - name: Enforce repository invariants
         run: python3 scripts/check_invariants.py
+      - name: Test invariant rules
+        run: python3 tests/check_invariants_rules.py
       - name: Run test suite
         run: cargo test --locked
 
@@ -119,7 +121,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       PKG_VERSION: ${{ needs.prepare.outputs.pkg_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install build & packaging tools
@@ -238,12 +240,12 @@ jobs:
     container:
       image: rust:bullseye
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build dependencies & update Rust stable (Debian 11 Bullseye)
         run: |
           sed -i '/bullseye-security/d' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
           apt-get update
-          apt-get install -y --no-upgrade build-essential cmake pkg-config nasm \
+          apt-get install -y --no-upgrade build-essential cmake pkg-config nasm libclang1-11 \
             libasound2-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libssl-dev \
             libgtk-3-dev
@@ -298,7 +300,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       NUMERIC_VERSION: ${{ needs.prepare.outputs.numeric_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Enforce repository invariants
@@ -334,7 +336,7 @@ jobs:
       OPUS_STATIC: "1"
       OPUS_NO_PKG: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -452,8 +454,8 @@ jobs:
       TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
       IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: release_assets
           merge-multiple: true

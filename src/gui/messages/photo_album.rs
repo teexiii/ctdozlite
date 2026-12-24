@@ -45,21 +45,83 @@ fn album_display_order<'a>(album: &[(usize, &'a ChatMessage)]) -> Vec<(usize, &'
     keyed.into_iter().map(|(_, v)| v).collect()
 }
 
+/// Inputs shared by an album bubble and every tile in it.
+pub(super) struct AlbumRenderCtx<'a, 'b> {
+    /// Name shown as the sender in the image viewer and the context menu.
+    pub sender_label: &'a str,
+    pub pal: &'a ThemePalette,
+    pub text_col: Color32,
+    pub sticker_textures: &'a HashMap<String, TextureHandle>,
+    pub loading_stickers: &'b mut HashSet<String>,
+    pub failed_stickers: &'a HashMap<String, (u8, std::time::Instant)>,
+    pub emoji_textures: &'a HashMap<String, TextureHandle>,
+}
+
+/// Egui memory id of an album, derived from its first photo in display order so the grid and
+/// a quote jump address the same album. Two albums in one view never share it.
+fn album_root_id(first: &ChatMessage) -> Id {
+    Id::new(("photo_album", &first.id, first.ts))
+}
+
+/// Egui memory slot naming the album photo a quote jump is scrolling to.
+fn jump_target_slot() -> Id {
+    Id::new("photo_album_jump_target")
+}
+
+/// Egui memory slot holding where that photo's tile was drawn this frame.
+fn jump_tile_slot() -> Id {
+    Id::new("photo_album_jump_tile")
+}
+
+/// Prepare a quote jump to `target_msg_id` inside `album`: expand the album so the photo gets a
+/// tile, and ask the grid to record that tile's rect so the jump scrolls to the photo itself
+/// rather than the middle of a tall album.
+pub(crate) fn prepare_album_jump(
+    ctx: &egui::Context,
+    album: &[(usize, &ChatMessage)],
+    target_msg_id: &str,
+) {
+    let Some(&(_, first)) = album_display_order(album).first() else {
+        return;
+    };
+    let expand_id = album_root_id(first).with("expanded");
+    ctx.data_mut(|d| {
+        d.insert_temp(expand_id, true);
+        d.insert_temp(jump_target_slot(), target_msg_id.to_string());
+        d.remove::<Rect>(jump_tile_slot());
+    });
+}
+
+/// Remember where `msg`'s tile was drawn when a quote jump is scrolling to it.
+fn record_jump_tile(ui: &egui::Ui, msg: &ChatMessage, rect: Rect) {
+    if ui
+        .data(|d| d.get_temp::<String>(jump_target_slot()))
+        .is_some_and(|target| target == msg.id)
+    {
+        ui.data_mut(|d| d.insert_temp(jump_tile_slot(), rect));
+    }
+}
+
+/// Rect of the tile recorded since [`prepare_album_jump`], ending that jump request.
+pub(crate) fn take_album_jump_tile(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data_mut(|d| {
+        d.remove::<String>(jump_target_slot());
+        let rect = d.get_temp::<Rect>(jump_tile_slot());
+        d.remove::<Rect>(jump_tile_slot());
+        rect
+    })
+}
+
 /// Draw an album as a mosaic of center-cropped tiles under a header with the photo count and
 /// a "save all" button. Clicking a tile opens it; the "+N" tile expands the album.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_photo_album_grid(
     ui: &mut egui::Ui,
     album: &[(usize, &ChatMessage)],
-    sender_label: &str,
-    pal: &ThemePalette,
-    text_col: Color32,
     max_text_width: f32,
-    sticker_textures: &HashMap<String, TextureHandle>,
-    loading_stickers: &mut HashSet<String>,
-    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
-    emoji_textures: &HashMap<String, TextureHandle>,
+    cx: &mut AlbumRenderCtx<'_, '_>,
 ) -> Option<BubbleAction> {
+    let pal = cx.pal;
+    let text_col = cx.text_col;
     let mut action = None;
     let members = album_display_order(album);
     let &(_, first) = members.first()?;
@@ -67,7 +129,7 @@ pub(super) fn render_photo_album_grid(
     let grid_w = album_grid_width(total, max_text_width);
     // Every id below derives from the album's first message, so two albums in one view never
     // share a widget id (shared ids leave only the last button clickable).
-    let album_id = Id::new(("photo_album", &first.id, first.ts));
+    let album_id = album_root_id(first);
     let expand_id = album_id.with("expanded");
     let expanded = ui.data(|d| d.get_temp::<bool>(expand_id)).unwrap_or(false);
     let (shown, hidden) = visible_tiles(total, expanded);
@@ -76,9 +138,13 @@ pub(super) fn render_photo_album_grid(
     ui.spacing_mut().item_spacing = Vec2::splat(ALBUM_GAP);
     match album_header(ui, album_id, pal, grid_w, total, expanded && collapsible) {
         Some(HeaderClick::SaveAll) => {
-            action = Some(save_album_action(&members, failed_stickers));
+            action = Some(save_album_action(&members, cx.failed_stickers));
         }
-        Some(HeaderClick::Collapse) => ui.data_mut(|d| d.insert_temp(expand_id, false)),
+        Some(HeaderClick::Collapse) => {
+            ui.data_mut(|d| {
+                d.insert_temp(expand_id, false);
+            });
+        }
         None => {}
     }
 
@@ -97,18 +163,12 @@ pub(super) fn render_photo_album_grid(
                     size: Vec2::new(w, h),
                     overflow,
                 };
-                match render_album_tile(
-                    ui,
-                    &tile,
-                    sender_label,
-                    pal,
-                    text_col,
-                    sticker_textures,
-                    loading_stickers,
-                    failed_stickers,
-                    emoji_textures,
-                ) {
-                    Some(TileClick::Expand) => ui.data_mut(|d| d.insert_temp(expand_id, true)),
+                match render_album_tile(ui, &tile, cx) {
+                    Some(TileClick::Expand) => {
+                        ui.data_mut(|d| {
+                            d.insert_temp(expand_id, true);
+                        });
+                    }
                     Some(TileClick::Action(a)) => action = Some(a),
                     None => {}
                 }
@@ -241,7 +301,7 @@ const PILL_ICON: f32 = 13.0;
 
 /// Rect of a header pill whose right edge sits at `right`, vertically centered in `row`.
 fn header_pill(ui: &egui::Ui, row: Rect, right: f32, label: &str, icon: Option<&str>) -> Rect {
-    let text_w = ui.fonts(|f| {
+    let text_w = ui.fonts_mut(|f| {
         f.layout_no_wrap(
             label.to_string(),
             FontId::proportional(PILL_FONT),
@@ -281,9 +341,9 @@ fn paint_header_pill(
         ),
         (false, true) => (pal.bg_hover, pal.border, pal.text_primary),
     };
-    painter.rect_filled(rect, Rounding::same(11.0), fill);
+    painter.rect_filled(rect, CornerRadius::same(11), fill);
     if stroke != Color32::TRANSPARENT {
-        painter.rect_stroke(rect, Rounding::same(11.0), Stroke::new(1.0_f32, stroke));
+        painter.rect_stroke(rect, CornerRadius::same(11), Stroke::new(1.0_f32, stroke), egui::StrokeKind::Middle);
     }
     let mut x = rect.left() + 10.0;
     if let Some(icon) = icon {
@@ -349,7 +409,7 @@ fn paint_overflow_counter(ui: &egui::Ui, resp: &egui::Response, more: usize, siz
     let alpha = if resp.hovered() { 120 } else { 150 };
     ui.painter().rect_filled(
         resp.rect,
-        Rounding::same(TILE_ROUNDING),
+        CornerRadius::same((TILE_ROUNDING).round() as u8),
         Color32::from_rgba_unmultiplied(8, 12, 20, alpha),
     );
     ui.painter().text(
@@ -364,18 +424,21 @@ fn paint_overflow_counter(ui: &egui::Ui, resp: &egui::Response, more: usize, siz
 /// Draw one tile: the cropped thumbnail (or a placeholder), hover ring, per-photo save button
 /// and context menu. With `overflow` set it dims the photo under a "+N" counter that expands
 /// the album when clicked.
-#[allow(clippy::too_many_arguments)]
 fn render_album_tile(
     ui: &mut egui::Ui,
     tile: &AlbumTile<'_>,
-    sender_label: &str,
-    pal: &ThemePalette,
-    text_col: Color32,
-    sticker_textures: &HashMap<String, TextureHandle>,
-    loading_stickers: &mut HashSet<String>,
-    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
-    emoji_textures: &HashMap<String, TextureHandle>,
+    cx: &mut AlbumRenderCtx<'_, '_>,
 ) -> Option<TileClick> {
+    let AlbumRenderCtx {
+        sender_label,
+        pal,
+        text_col,
+        sticker_textures,
+        failed_stickers,
+        emoji_textures,
+        ..
+    } = *cx;
+    let loading_stickers = &mut *cx.loading_stickers;
     let m = tile.msg;
     let size = tile.size;
     let Some(thumb_url) = photo_effective_url(m, failed_stickers) else {
@@ -387,9 +450,10 @@ fn render_album_tile(
             Sense::hover()
         };
         let (rect, resp) = ui.allocate_exact_size(size, sense);
+        record_jump_tile(ui, m, rect);
         ui.painter().rect_filled(
             rect,
-            Rounding::same(TILE_ROUNDING),
+            CornerRadius::same((TILE_ROUNDING).round() as u8),
             text_col.linear_multiply(0.06),
         );
         let more = tile.overflow?;
@@ -420,7 +484,7 @@ fn render_album_tile(
                     .uv(cover_uv_for(tw as f32, th as f32, size.x / size.y.max(1.0)))
                     .fit_to_exact_size(size)
                     .maintain_aspect_ratio(false)
-                    .rounding(Rounding::same(TILE_ROUNDING))
+                    .corner_radius(CornerRadius::same((TILE_ROUNDING).round() as u8))
                     .sense(Sense::click()),
             )
         }
@@ -428,7 +492,7 @@ fn render_album_tile(
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
             ui.painter().rect_filled(
                 rect,
-                Rounding::same(TILE_ROUNDING),
+                CornerRadius::same((TILE_ROUNDING).round() as u8),
                 text_col.linear_multiply(0.06),
             );
             if tile.overflow.is_none() {
@@ -452,13 +516,16 @@ fn render_album_tile(
         }
     };
 
+    record_jump_tile(ui, m, resp.rect);
+
     if let Some(more) = tile.overflow {
         paint_overflow_counter(ui, &resp, more, size);
     } else if resp.hovered() {
         ui.painter().rect_stroke(
             resp.rect,
-            Rounding::same(TILE_ROUNDING),
+            CornerRadius::same((TILE_ROUNDING).round() as u8),
             Stroke::new(1.6_f32, pal.primary),
+            egui::StrokeKind::Middle,
         );
     }
 

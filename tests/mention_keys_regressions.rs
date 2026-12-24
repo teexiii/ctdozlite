@@ -26,8 +26,8 @@ fn run_composer(key: Key, popup_open: bool, lock_focus: bool) -> (String, Mentio
         if frame == 2 {
             input.events.push(key_event(key));
         }
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 if frame == 2 && popup_open {
                     claimed = ui.input_mut(consume_mention_nav_keys);
                 }
@@ -42,6 +42,7 @@ fn run_composer(key: Key, popup_open: bool, lock_focus: bool) -> (String, Mentio
                 }
             });
         });
+        out.textures_delta.clear();
     }
     (text, claimed, focused)
 }
@@ -96,9 +97,9 @@ fn shift_arrow_is_left_for_text_selection() {
     });
     let mut claimed = MentionNavKeys::default();
     let mut still_there = false;
-    let _ = ctx.run(raw, |ctx| {
-        claimed = ctx.input_mut(consume_mention_nav_keys);
-        still_there = ctx.input(|i| {
+    let mut out = ctx.run_ui(raw, |ui| {
+        claimed = ui.input_mut(consume_mention_nav_keys);
+        still_there = ui.input(|i| {
             i.events.iter().any(|e| {
                 matches!(
                     e,
@@ -110,6 +111,7 @@ fn shift_arrow_is_left_for_text_selection() {
             })
         });
     });
+    out.textures_delta.clear();
     assert!(!claimed.up, "Shift+Up must not move the popup selection");
     assert!(still_there, "Shift+Up must reach the editor");
 }

@@ -14,6 +14,8 @@ pub mod chat;
 pub mod clock;
 pub mod crypto;
 pub mod doc_preview;
+/// Attachment downloads: idle-bounded, cancellable, resumable only when safe.
+pub mod download;
 pub mod endpoints;
 pub mod feed;
 /// Attachment download state and reuse of already-saved files.
@@ -22,10 +24,12 @@ pub mod file_download;
 pub mod friend_status;
 pub mod gui;
 pub mod history_sync;
+pub mod hydrate_match;
 /// Location parsing, Web Mercator tile math, stitching, and cookieless tile fetching.
 pub mod location;
 pub mod logger;
 pub mod login;
+pub mod login_error;
 pub mod media;
 pub mod message_model;
 /// Keyboard handling for the `@mention` suggestion popup.
@@ -43,11 +47,28 @@ pub mod session;
 pub mod session_vault;
 /// One GUI process per data folder: instance lock and "show window" requests.
 pub mod single_instance;
+/// Deferred raise/focus after tray or second-instance show (X11 YesWait + Wayland).
+pub mod window_activate;
+/// Updates for installations from a `.deb` or `.rpm`, through the system package manager.
+#[cfg(target_os = "linux")]
+pub mod linux_package;
+/// Exit with `_exit` when the X server connection is lost, instead of hanging in Xlib.
+#[cfg(target_os = "linux")]
+pub mod x11_io_error;
+pub mod proxy_tunnel;
 pub mod socket;
 /// NFC normalisation of display and composer text (egui does not shape combining marks).
 pub mod text_normalize;
 pub mod storage_manager;
 pub mod store;
+/// Declarative Theme Plugin engine (built-in Christmas, Tet + community `themes/` plugins).
+pub mod theme_plugin;
+/// Unified Chrome/Obsidian-style Extension Manifest, Registry, and CLI validator.
+pub mod extension_manifest;
+/// Cookieless GitHub Community Extension Store client & zip-slip-safe installer.
+pub mod extension_store;
+/// Pure-Rust async JSON-RPC 2.0 Sidecar Host & `UiNode` protocol for Tier-2 extensions.
+pub mod extension_host;
 /// Pure Sync V2 protobuf decoder, message/conversation normalizer, and bounded decompression.
 pub mod sync_proto;
 /// Typed, `sync_id`-keyed Sync V2 session state machine and Idle/Active timer engine.
@@ -82,6 +103,10 @@ pub mod llm;
 /// Shared backend for chat/message/reaction banners
 /// (DailyNotifier is intentionally NOT used: its payload is hardcoded generic).
 pub mod os_notify;
+/// Native Windows 11 WinRT Toast Notifications with rounded avatar and inline Quick Reply (#288).
+pub mod windows_toast;
+/// OS light/dark preference for the GUI "system" theme mode (Linux via gsettings).
+pub mod os_theme;
 pub mod thread_script;
 pub mod tg_bridge;
 
@@ -89,6 +114,8 @@ pub mod tg_bridge;
 pub mod native_notifications;
 /// Direct cross-platform image layout and OS printing backend (#277).
 pub mod image_print;
+pub mod startup_diagnostics;
 
-#[cfg(any(windows, test))]
-mod clipboard_dib;
+/// Clipboard DIB/PNG encoding & checked decoding across platforms.
+pub mod clipboard_dib;
+mod native_video_session;

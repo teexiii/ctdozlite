@@ -19,24 +19,32 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 > [!CAUTION]
 > **Miễn trừ trách nhiệm:** Dự án chỉ phục vụ học tập & nghiên cứu tương thích giao thức (*Educational & Interoperability Research Only*), **hoàn toàn phi thương mại** (không thu phí, không quảng cáo, không thu thập dữ liệu) và **không liên kết với VNG / Zalo**. Chi tiết pháp lý & cam kết gỡ bỏ trong 72h xem tại mục [Pháp lý & Ghi công](#-pháp-lý--ghi-công).
 
-![Giao diện ctdozlite Native trên Windows](docs/assets/demo-windows.png)
+![Giao diện ctdozlite v0.1.9 Native trên Windows 11](ctdozlite_landing/assets/app-real.png)
+
+| Cài đặt (Dark Mode) | Cài đặt (Light Mode) | Gợi ý `:emoji` (`#318`) |
+| :---: | :---: | :---: |
+| ![Cài đặt Dark Mode](ctdozlite_landing/assets/shot-settings-dark.webp) | ![Cài đặt Light Mode](ctdozlite_landing/assets/shot-settings-light.webp) | ![Gợi ý emoji shortcode](ctdozlite_landing/assets/shot-emoji.webp) |
+| **Nhãn dán & Emoji nổi** | **In ảnh trực tiếp (`#277`)** | **Gọi Video ZRTP thuần Rust** |
+| ![Popover Nhãn dán và Emoji](ctdozlite_landing/assets/shot-stickers.webp) | ![Cửa sổ in ảnh trực tiếp](ctdozlite_landing/assets/shot-print.webp) | ![Cửa sổ gọi video ZRTP](ctdozlite_landing/assets/shot-call.webp) |
 
 ---
 
-## Có gì mới trong v0.1.8 & bản thử nghiệm v0.1.9-beta
+## Có gì mới trong v0.2.0
 
-- **Thử nghiệm ([`v0.1.9-beta` Pre-release](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.9-beta)):** Làm mới giao diện **Cài đặt** theo nhóm thẻ đồng nhất Dark/Light Mode, thiết kế lại bộ chọn **Nhãn dán & Emoji** dạng popover nổi theo phong cách Zalo PC (lưới 4/6 cột mở rộng, tìm kiếm tích hợp, thanh dock bộ nhãn dán, tab Emoji Twemoji và gợi ý ngữ cảnh tinh gọn), đồng thời sửa triệt để lỗi cắt mép phải / sát mép dưới khung nhập chat. Xem [Changelog v0.1.9-beta](CHANGELOG.md#019-beta---2026-12-15).
-- **Ổn định ([`v0.1.8`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.8) — mới nhất cho mọi người dùng):**
-  - **Nâng cấp toàn diện gọi thoại & gọi video (Call / Video Call):** Giải mã video nhận & PIP bằng OpenH264 native (hỗ trợ dọc tới 1080p), tối ưu truyền webcam `640×480 @ 24fps` độ trễ thấp giữ nguyên thứ tự P-frame FIFO, sửa trễ âm thanh và bổ sung đầy đủ RTCP `SR+SDES`, TWCC feedback, Audio/Video NACK retransmission, Opus FEC cùng bảo mật log ở Production Mode.
-  - **In ảnh trực tiếp ngay trong ứng dụng (`#277`):** Cửa sổ in ảnh native chuyên dụng với xem trước trực tiếp (WYSIWYG), xoay/lật, 8 khổ giấy, lưới `1`–`9` ảnh, chế độ Tài liệu, lưu PNG và in trực tiếp qua Win32 GDI / CUPS `lp`.
-  - **Ổn định đồng bộ & trải nghiệm khung chat sau bản beta:** Hợp nhất chuẩn mã nhóm `group_wire_id` ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296)), phục hồi WebSocket Sync V2 & chống lặp lỗi `502` ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295)), khôi phục lịch sử nhóm đã lưu sau khởi động lại ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264)), giữ yên vị trí cuộn khi gộp tin nhắn ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270)), giữ ngắt dòng trong bong bóng chat ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292)), chọn thư mục Cài đặt trên luồng nền ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283)) và gia cố QR / HTTP REST / kiểm chứng rollback trình cập nhật. Xem chi tiết tại [Changelog v0.1.8](CHANGELOG.md#018---2026-12-15).
-- *Các bản phát hành trước ([`v0.1.8-beta`](CHANGELOG.md#018-beta---2026-12-12) · [`v0.1.7`](CHANGELOG.md#017---2026-12-12) · [`v0.1.6`](CHANGELOG.md#016---2026-12-08)):* Pure-Rust Phone Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274)), sửa dán ảnh `Cmd+V` trên macOS ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273)), đồng bộ tắt thông báo & thư mục tải về ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275)), mã hóa `session_vault`, SQLite v8 đa tài khoản và trình xem trước 40+ định dạng.
+- **Chính thức ([`v0.2.0`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.0) — `eframe`/`egui 0.38.1`):**
+  - **Chủ đề (Theme Engine) & Nền tảng Plugin/Extension thuần Rust (`plugin/theme` + `plugin/extension`):** Hỗ trợ chủ đề Giáng sinh, Tết, Trung thu kèm hiệu ứng nền 0% CPU khi ẩn; kiến trúc Extension kiểu Chrome/Obsidian (Kho cộng đồng cookieless, JSON-RPC sidecar host, native `egui` UI Kit, 3 gói khởi đầu `quick-replies-vi`, `cyberpunk-neon`, `halloween-night`).
+  - **Định dạng văn bản RTF (`Ctrl+Shift+X`) & ~85 mã cảm xúc Zalo cổ điển:** In đậm/nghiêng/gạch chân/màu chữ theo vùng chọn ngay trong khung nhập + đầy đủ `:B`, `:D`, `:)`, `/-beer`…
+  - **Windows 11 WinRT Toast (`#288`) & Huy hiệu chưa đọc trên Taskbar/Dock (`#354`):** Thông báo góc gốc Windows 11 kèm logo app, avatar tròn, trả lời nhanh và badge số tin chưa đọc trên Taskbar Windows / Dock macOS.
+  - **Popup Thông tin tài khoản (`#315`), Thanh Khôi phục 5s & Trải nghiệm File:** Xem hồ sơ từ avatar sidebar, khôi phục tin nhắn trong 5 giây khi xóa/thu hồi, xem file nội bộ tới 64 MB kèm *Save As* native.
+  - **Tìm kiếm FTS5 không dấu, Webcam Native, `egui 0.38.1` & Vá lỗi (`#350`, `#353`, `#355`):** RAM khi chờ chỉ **~10,6 – 12,9 MB**, giữ IME Tiếng Việt ổn định, hết ô trống sau khi xóa, hết lặp thẻ cuộc gọi nhỡ, chống auto-seen khi ẩn cửa sổ và đạt 0 cảnh báo bảo mật CodeQL. Nhánh cũ `egui 0.29` được bảo tồn tại [`legacy/egui-0.29`](https://github.com/ctdoteam1110/ctdozlite/tree/legacy/egui-0.29). Xem đầy đủ tại [Changelog v0.2.0](CHANGELOG.md#020---2026-12-23).
+- *Các bản phát hành trước ([`v0.1.9`](CHANGELOG.md#019---2026-12-21) · [`v0.1.8`](CHANGELOG.md#018---2026-12-15) · [`v0.1.7`](CHANGELOG.md#017---2026-12-12) · [`v0.1.6`](CHANGELOG.md#016---2026-12-08)):* Tin nhắn thoại native (`#285`), copy ảnh clipboard (`#306`), lưới album mosaic (`#280`), Win32 DWM Windows 11, Linux Wayland/D-Bus, Pure-Rust Phone Sync V2 (`#274`), mã hóa `session_vault` và SQLite WAL đa tài khoản.
 
-## ⚡ Hiệu năng thực tế (`v0.1.4` → `v0.1.8`)
+## ⚡ Hiệu năng thực tế (`v0.1.4` → `v0.2.0`)
 
 | Chỉ số (Windows 11) | Zalo PC (Electron) | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
-| **RAM khi chờ (Working Set)** | 1.800 – 1.975 MB | **~97 MB** *(v0.1.7 / v0.1.8; tiết kiệm >94%)* |
+| **RAM khi chờ (Private WS / Task Manager)** | 1.800 – 1.975 MB | **~10,6 – 12,9 MB** *(v0.2.0 `egui 0.38.1`; tự trim về ~31 MB sau thao tác, đỉnh ~96,7 MB khi lướt ảnh/chat — tiết kiệm >95%)* |
+| **RAM Total Working Set** | 1.800 – 1.975 MB | **~25,7 – 30 MB** khi chờ · **~70,7 MB** trung bình 30s *(v0.1.8: ~97 MB)* |
 | **Số tiến trình nền** | 7 tiến trình | **1 tiến trình duy nhất** |
 | **Kích thước binary** | ~136 MB | **~47,6 MB** *(~17,2 MB khi strip symbols)* |
 | **Khởi động cửa sổ** | 2,5 – 4,0 giây | **~0,04 – 0,15 giây** |
@@ -127,9 +135,9 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 | **Đỗ Mạnh Cường** | [@cuongdm75](https://github.com/cuongdm75) | Chọn thư mục tải native, tùy chỉnh UI, trả lời trích dẫn, chuyển tiếp tin nhắn & bảo toàn link card |
 | **Trần Đức Thịnh** | [@Fin12n](https://github.com/Fin12n) | Thiết kế lại thẻ tập tin, phát video trực tiếp, cải tiến UI/UX & giải mã Sync V2 protobuf |
 | **hoanglong149** | [@hoanglong149](https://github.com/hoanglong149) | Wasmtime Sync V2, chống thu hồi, tối ưu CPU/RAM, TUI + LLM Agent & cầu nối Telegram ↔ Zalo |
-| **ngxccc · TraiNguyenVan · ducseul · gr219 · GrootTheDeveloper · minhngoc2512 · Leoaxo098 · ziq3 · NamGTitm · Keinamvy · NguyenThoaizippro · thanhtrieunguyen** | Cộng đồng GitHub | Pure-Rust Sync V2 ([`#274`](https://github.com/ctdoteam1110/ctdozlite/pull/274)), macOS `Cmd+V`/`NSImage` ([`#273`](https://github.com/ctdoteam1110/ctdozlite/pull/273)), đồng bộ tắt thông báo & `download_dir` ([`#269`](https://github.com/ctdoteam1110/ctdozlite/pull/269), [`#275`](https://github.com/ctdoteam1110/ctdozlite/pull/275)), bộ gõ Linux IME, đa tài khoản, album đa tệp, Tray, Twemoji & Polls |
+| **ngxccc · TraiNguyenVan · ducseul · gr219 · GrootTheDeveloper · minhngoc2512 · Leoaxo098 · ziq3 · NamGTitm · Keinamvy · NguyenThoaizippro · thanhtrieunguyen · teexiii · Trinity030-dev · bangpham9706 · khonloi** | Cộng đồng GitHub | Pure-Rust Sync V2 ([`#274`](https://github.com/ctdoteam1110/ctdozlite/pull/274)), macOS `Cmd+V`/`NSImage` ([`#273`](https://github.com/ctdoteam1110/ctdozlite/pull/273)), đồng bộ tắt thông báo & `download_dir` ([`#269`](https://github.com/ctdoteam1110/ctdozlite/pull/269), [`#275`](https://github.com/ctdoteam1110/ctdozlite/pull/275)), zoom xem ảnh 25%/notch ([`#282`](https://github.com/ctdoteam1110/ctdozlite/pull/282)), bộ gõ Linux IME, đa tài khoản, album đa tệp, Tray, Twemoji & Polls |
 
-👉 Danh sách vinh danh đầy đủ **117+ thành viên** đóng góp mã nguồn, kiểm thử và báo lỗi: **[Bảng vàng Contributors](https://ctdozlite.ctdo.net/contributors.html)**.
+👉 Danh sách vinh danh đầy đủ **124+ thành viên** đóng góp mã nguồn, kiểm thử và báo lỗi: **[Bảng vàng Contributors](https://ctdozlite.ctdo.net/contributors.html)**.
 
 ---
 

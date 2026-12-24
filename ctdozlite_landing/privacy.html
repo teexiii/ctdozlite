@@ -10,42 +10,42 @@
 <link rel="icon" href="assets/app_icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
-    --radius-card: 12px;
-    --radius-btn: 8px;
+    --radius-card: 14px;
+    --radius-btn: 999px;
     --radius-chip: 999px;
     --max: 860px;
-    --sans: 'Geist', ui-sans-serif, system-ui, sans-serif;
+    --sans: 'Be Vietnam Pro', ui-sans-serif, system-ui, sans-serif;
     --mono: 'JetBrains Mono', ui-monospace, monospace;
     --ease: cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   html[data-theme="dark"] {
-    --bg: #282c34;
-    --surface: #2c313a;
-    --surface-2: #353b45;
-    --text: #e5e5e6;
-    --text-2: #abb2bf;
-    --border: #181a1f;
-    --accent: #61afef;
-    --accent-contrast: #21252b;
-    --accent-soft: rgba(97, 175, 239, 0.15);
-    --highlight: #56b6c2;
+    --bg: #070a10;
+    --surface: #0e131e;
+    --surface-2: #161e2e;
+    --text: #f8fafc;
+    --text-2: #cbd5e1;
+    --border: rgba(203, 213, 225, 0.14);
+    --accent: #38bdf8;
+    --accent-contrast: #04111d;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --highlight: #38bdf8;
   }
 
   html[data-theme="light"] {
-    --bg: #fafafa;
+    --bg: #f8fafc;
     --surface: #ffffff;
-    --surface-2: #f0f0f1;
-    --text: #202227;
-    --text-2: #383a42;
-    --border: #e5e5e6;
-    --accent: #4078f2;
+    --surface-2: #f1f5f9;
+    --text: #0f172a;
+    --text-2: #334155;
+    --border: rgba(15, 23, 42, 0.12);
+    --accent: #0369a1;
     --accent-contrast: #ffffff;
-    --accent-soft: rgba(64, 120, 242, 0.12);
-    --highlight: #0184bc;
+    --accent-soft: rgba(3, 105, 161, 0.1);
+    --highlight: #0369a1;
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -122,7 +122,7 @@
   html[data-theme="dark"] .theme-toggle .t-dark,
   html[data-theme="light"] .theme-toggle .t-light {
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-contrast);
   }
 
   main { padding: 60px 0 90px; }
@@ -213,7 +213,7 @@
   <div class="wrap">
     <div class="meta-tag">Chính sách minh bạch &amp; Bảo vệ dữ liệu cá nhân</div>
     <h1>Chính sách quyền riêng tư</h1>
-    <div class="updated">Cập nhật lần cuối: 12/12/2026 (v0.1.7 / v0.1.8-beta) · Tham chiếu Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15 &amp; Nghị định 356/2025/NĐ-CP</div>
+    <div class="updated">Cập nhật lần cuối: 21/12/2026 (v0.1.9) · Tham chiếu Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15 &amp; Nghị định 356/2025/NĐ-CP</div>
 
     <div class="card-box">
       <p style="margin-bottom: 0; color: var(--text); font-weight: 500;">
@@ -261,7 +261,7 @@
     <ul>
       <li><strong>Trợ lý AI (LLM):</strong> khi dùng chức năng tóm tắt/trả lời (ví dụ lệnh <code>/sum</code> trong TUI, agent trong GUI), nội dung hội thoại và ghi chú được gửi tới endpoint AI bạn cấu hình trong Cài đặt &rarr; Trợ lý AI. Nếu endpoint là một dịch vụ host (DeepSeek, OpenAI, Anthropic, OpenRouter...), nội dung đó rời máy và chịu điều khoản của nhà cung cấp đó — thường đặt máy chủ ở nước ngoài. Nếu endpoint là Ollama trên 127.0.0.1, dữ liệu không rời máy. Ứng dụng có thể tự nhận cấu hình từ <code>~/.config/opencode/opencode.json</code> nếu bạn có — hãy kiểm tra mục "Trợ lý AI" trong Cài đặt để biết provider đang dùng.</li>
       <li><strong>Cầu nối Telegram &harr; Zalo (<code>--tg-bridge</code>):</strong> nội dung tin nhắn, tệp đính kèm và thông tin điều khiển được chuyển qua Telegram Bot API tới/từ các chat Telegram bạn cấu hình qua <code>TELEGRAM_BOT_TOKEN</code> và <code>TELEGRAM_OWNER_ID</code>.</li>
-      <li><strong>Kiểm tra cập nhật:</strong> Ứng dụng truy vấn GitHub Releases API (<code>api.github.com</code>) để kiểm tra phiên bản ổn định mới (hoặc bản thử nghiệm Pre-release như v0.1.8-beta nếu bạn tự bật tùy chọn kênh Beta trong <em>Cài đặt &rarr; Cập nhật</em>). GitHub nhìn thấy địa chỉ IP và User-Agent của kết nối HTTP; không có dữ liệu hội thoại nào được gửi kèm.</li>
+      <li><strong>Kiểm tra cập nhật:</strong> Ứng dụng truy vấn GitHub Releases API (<code>api.github.com</code>) để kiểm tra phiên bản ổn định mới (hoặc bản thử nghiệm Pre-release như v0.1.9-beta.4 nếu bạn tự bật tùy chọn kênh Beta trong <em>Cài đặt &rarr; Cập nhật</em>). GitHub nhìn thấy địa chỉ IP và User-Agent của kết nối HTTP; không có dữ liệu hội thoại nào được gửi kèm.</li>
       <li><strong>Trang web dự án:</strong> Mở <code>ctdozlite.ctdo.net</code> sẽ tải phông chữ từ Google Fonts (<code>fonts.googleapis.com</code> / <code>fonts.gstatic.com</code>) — trình duyệt của bạn kết nối trực tiếp tới máy chủ Google cho tác vụ hiển thị này. Ứng dụng desktop không kết nối tới Google.</li>
     </ul>
     <p>

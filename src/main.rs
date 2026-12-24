@@ -11,7 +11,7 @@ use anyhow::Result;
 use session::Session;
 pub use zalo_rust::{
     account_manager, agent, api_mcp, audio, auth, call, chat, clock, crypto, data_dir, endpoints,
-    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model,
+    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model, os_theme,
     param_cipher, qr, reactions, scheduler, session, single_instance, socket, storage_manager,
     store, tg_bridge, tui, ui, unread, updater, voip_log,
 };
@@ -21,16 +21,48 @@ pub const POLL_SECS: u64 = 4;
 fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()?;
     rt.block_on(fut)
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    zalo_rust::windows_toast::init_aumid();
+    let full_args: Vec<String> = std::env::args().collect();
+    if ctdozlite_native_video_capture::run_helper_if_requested(&full_args)? {
+        return Ok(());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--validate-extension") {
+        let Some(dir_arg) = args.get(pos + 1) else {
+            eprintln!("Usage: ctdozlite --validate-extension <extension-dir>");
+            std::process::exit(2);
+        };
+        match zalo_rust::extension_manifest::validate_extension_dir(std::path::Path::new(dir_arg)) {
+            Ok(rep) => {
+                println!(
+                    "PASS: extension '{}' ({}) [{:?}]",
+                    rep.id, rep.name, rep.tier
+                );
+                for w in &rep.warnings {
+                    println!("  WARN: {w}");
+                }
+                return Ok(());
+            }
+            Err(errs) => {
+                eprintln!("FAIL: extension validation failed:");
+                for e in &errs {
+                    eprintln!("  - {e}");
+                }
+                std::process::exit(1);
+            }
+        }
     }
     if args.iter().any(|a| a == "--check-update") {
         return run_async(async {
@@ -58,7 +90,7 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
-                        updater::notify_os_new_update(
+                        updater::notify_os_new_update_detached(
                             &info.latest_version,
                             &info.current_version,
                             &info.release_title,
@@ -87,7 +119,9 @@ fn main() -> Result<()> {
         println!("{}", data_path.display());
         return Ok(());
     }
-    std::panic::set_hook(Box::new(|info| {
+    let crash_log_path = data_path.join("crash.log");
+    let crash_log_for_panic = crash_log_path.clone();
+    std::panic::set_hook(Box::new(move |info| {
         use std::io::Write;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -99,11 +133,13 @@ fn main() -> Result<()> {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("crash.log")
+            .open(&crash_log_for_panic)
         {
             let _ = f.write_all(msg.as_bytes());
         }
     }));
+    #[cfg(target_os = "windows")]
+    install_win32_crash_filter(&crash_log_path);
     let dev_mode = args
         .iter()
         .any(|a| a == "--dev" || a == "-v" || a == "--verbose");
@@ -218,13 +254,11 @@ fn main() -> Result<()> {
     // session of a GUI that is running on the same data folder.
     if launches_gui || force_logout {
         let here = std::path::Path::new(".");
-        // A launch that names no data folder (shortcut, tray, Start menu, Run entry) means
-        // "bring my app back": it also raises instances running on other data folders.
-        // A `--minimized` launch must not pop other windows up at login.
+        // No data folder named and not a login start: also raise instances on other data folders.
         let plain_launch = !args
             .iter()
             .any(|a| a == "--minimized" || a.starts_with("--data-dir") || a.starts_with("--profile"));
-        match single_instance::acquire(here) {
+        match single_instance::acquire_within(here, single_instance::take_update_wait()) {
             // A probe-only launch drops the guard at once, releasing the lock.
             Ok(single_instance::Acquired::Primary(guard)) => {
                 if launches_gui {
@@ -243,8 +277,6 @@ fn main() -> Result<()> {
                 if plain_launch {
                     single_instance::notify_other_instances(here);
                 }
-                // A `--minimized` launch (the Run entry at login) must leave a running
-                // window where it is instead of restoring it.
                 if start_minimized {
                     return Ok(());
                 }
@@ -376,6 +408,7 @@ fn main() -> Result<()> {
 
     if launch_gui {
         println!("🚀 Đang khởi chạy giao diện đồ họa ctdozlite (egui)…");
+        os_theme::prewarm(gui::saved_theme_mode().as_deref() == Some("system"));
         #[cfg(target_os = "windows")]
         if dev_mode {
             #[link(name = "kernel32")]
@@ -409,6 +442,8 @@ fn main() -> Result<()> {
         let app_session = s;
         // Borrowed, not moved: the guard (and its lock) must outlive the creator closure.
         let show_target = instance_guard.as_mut();
+        #[cfg(target_os = "linux")]
+        zalo_rust::x11_io_error::install();
         let res = eframe::run_native(
             "ctdozlite",
             native_options,
@@ -425,21 +460,35 @@ fn main() -> Result<()> {
                 )))
             }),
         )
-        .map_err(|e| anyhow::anyhow!("Không thể khởi chạy GUI: {e}"));
-        if let Err(ref e) = res {
-            use std::io::Write;
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("crash.log")
+        .map_err(|e| {
+            let raw = e.to_string();
+            let formatted = zalo_rust::startup_diagnostics::format_gui_startup_error(&raw);
             {
-                let _ = writeln!(f, "[{ts}] EFRAME_EXIT_ERR: {e}");
+                use std::io::Write;
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&crash_log_path)
+                {
+                    if zalo_rust::startup_diagnostics::is_opengl_startup_error(&raw) {
+                        let _ = writeln!(
+                            f,
+                            "[{ts}] EFRAME_EXIT_ERR: {raw} | HINT: OpenGL 2.0+ required; update GPU driver, place x64 Mesa3D opengl32.dll next to ctdozlite.exe, or run ctdozlite --tui"
+                        );
+                    } else {
+                        let _ = writeln!(f, "[{ts}] EFRAME_EXIT_ERR: {raw}");
+                    }
+                }
             }
-        }
+            eprintln!("{formatted}");
+            #[cfg(target_os = "windows")]
+            show_win32_error_box("ctdozlite — Lỗi khởi chạy GUI", &formatted);
+            anyhow::anyhow!("{formatted}")
+        });
         if res.is_ok() {
             std::process::exit(0);
         }
@@ -632,5 +681,150 @@ impl LaunchFlags {
             return false;
         }
         self.gui || !(self.tui || self.qr || self.phone)
+    }
+}
+
+/// Displays a native modal error dialog on Windows when the GUI fails to start.
+#[cfg(target_os = "windows")]
+fn show_win32_error_box(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16()
+            .map(|u| if u == 0 { b' ' as u16 } else { u })
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let wide_title = to_wide_nul(title);
+    let wide_msg = to_wide_nul(message);
+    // SAFETY: Both UTF-16 buffers are NUL-terminated and live for the duration of MessageBoxW.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide_msg.as_ptr(),
+            wide_title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+static WIN32_CRASH_LOG_PATH_UTF16: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct Win32ExceptionRecord {
+    exception_code: u32,
+    exception_flags: u32,
+    exception_record: *const std::ffi::c_void,
+    exception_address: *const std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct Win32ExceptionPointers {
+    exception_record: *const Win32ExceptionRecord,
+    context_record: *const std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+fn encode_utf16_nul(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn push_ascii(buf: &mut [u8], pos: &mut usize, bytes: &[u8]) {
+    let end = pos.saturating_add(bytes.len()).min(buf.len());
+    let n = end.saturating_sub(*pos);
+    buf[*pos..end].copy_from_slice(&bytes[..n]);
+    *pos = end;
+}
+
+#[cfg(target_os = "windows")]
+fn push_hex_u64(buf: &mut [u8], pos: &mut usize, value: u64, digits: usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let count = digits.min(16);
+    for idx in (0..count).rev() {
+        let nibble = ((value >> (idx * 4)) & 0xF) as usize;
+        if *pos < buf.len() {
+            buf[*pos] = HEX[nibble];
+            *pos += 1;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+extern "system" fn win32_unhandled_exception_filter(info: *const Win32ExceptionPointers) -> i32 {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, WriteFile, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_ALWAYS,
+    };
+
+    let (code, addr) = if !info.is_null() {
+        // SAFETY: Windows SEH passes valid pointers when non-null; zero-allocation read only.
+        let rec = unsafe { (*info).exception_record };
+        if !rec.is_null() {
+            // SAFETY: ExceptionRecord header matches Win32 EXCEPTION_RECORD prefix layout.
+            unsafe { ((*rec).exception_code, (*rec).exception_address as usize) }
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    let mut msg = [0u8; 192];
+    let mut len = 0usize;
+    push_ascii(&mut msg, &mut len, b"WIN32_EXCEPTION: code=0x");
+    push_hex_u64(&mut msg, &mut len, u64::from(code), 8);
+    let label = zalo_rust::startup_diagnostics::describe_win32_exception_code(code);
+    push_ascii(&mut msg, &mut len, b" (");
+    push_ascii(&mut msg, &mut len, label.as_bytes());
+    push_ascii(&mut msg, &mut len, b") addr=0x");
+    push_hex_u64(&mut msg, &mut len, addr as u64, 16);
+    push_ascii(&mut msg, &mut len, b"\r\n");
+
+    if let Some(wide_path) = WIN32_CRASH_LOG_PATH_UTF16.get() {
+        if let Ok(len_u32) = u32::try_from(len) {
+            // SAFETY: `wide_path` is NUL-terminated for process lifetime and `msg[..len]` is stack-local.
+            unsafe {
+                let handle = CreateFileW(
+                    wide_path.as_ptr(),
+                    FILE_APPEND_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                );
+                if handle != INVALID_HANDLE_VALUE {
+                    let mut written = 0u32;
+                    let _ = WriteFile(handle, msg.as_ptr(), len_u32, &mut written, std::ptr::null_mut());
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(target_os = "windows")]
+fn install_win32_crash_filter(crash_log_path: &std::path::Path) {
+    type ExceptionFilter = Option<extern "system" fn(*const Win32ExceptionPointers) -> i32>;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetUnhandledExceptionFilter(lp_top_level_exception_filter: ExceptionFilter) -> ExceptionFilter;
+    }
+
+    let _ = WIN32_CRASH_LOG_PATH_UTF16.set(encode_utf16_nul(crash_log_path));
+    // SAFETY: `win32_unhandled_exception_filter` has valid ABI and uses no heap allocations.
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(win32_unhandled_exception_filter));
     }
 }

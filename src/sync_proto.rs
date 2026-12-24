@@ -544,6 +544,71 @@ pub fn is_global_noised_id(raw: &str) -> bool {
         && stripped.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
+/// Return `true` when `raw` is an unresolved 20-40 char uppercase+digit base32 Zalo
+/// `globalNoisedId` used as a sender identifier or fallback sender label.
+#[must_use]
+pub fn is_opaque_global_sender_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("group/")
+        .or_else(|| trimmed.strip_prefix("group_"))
+        .or_else(|| trimmed.strip_prefix("oneone/"))
+        .or_else(|| trimmed.strip_prefix("oneone_"))
+        .or_else(|| trimmed.strip_prefix('g'))
+        .unwrap_or(trimmed);
+    (20..=40).contains(&stripped.len())
+        && stripped
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && stripped.bytes().any(|b| b.is_ascii_uppercase())
+        && stripped.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// Collect unresolved base32 `globalNoisedId` values referenced by message senders, quotes,
+/// and mentions inside a decoded [`Sync2MessageChunk`] so callers can batch-decrypt them
+/// via `/api/gid/decrypt` before persisting rows.
+#[must_use]
+pub fn collect_unresolved_sync2_message_global_ids(
+    chunk: &Sync2MessageChunk,
+    noise_map: &ZNoiseIdMap,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut consider = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed == "-1" {
+            return;
+        }
+        let bare = trimmed
+            .strip_prefix("group/")
+            .or_else(|| trimmed.strip_prefix("group_"))
+            .or_else(|| trimmed.strip_prefix("oneone/"))
+            .or_else(|| trimmed.strip_prefix("oneone_"))
+            .or_else(|| trimmed.strip_prefix('g'))
+            .unwrap_or(trimmed);
+        if (is_global_noised_id(bare) || is_opaque_global_sender_id(bare))
+            && noise_map.resolve_to_local(bare) == bare
+            && seen.insert(bare.to_owned())
+        {
+            out.push(bare.to_owned());
+        }
+    };
+    for part in &chunk.partitions {
+        for rec in &part.messages {
+            consider(&rec.sender_id);
+            if let Some(meta) = rec.meta.as_ref() {
+                if let Some(q) = meta.quote.as_ref() {
+                    consider(&q.owner_id);
+                }
+                for m in &meta.mentions {
+                    consider(&m.uid);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Canonicalize a Sync V2 conversation or partition ID into `(thread_id, is_group)`.
 ///
 /// Returns `None` for empty inputs or unresolved base32 `globalNoisedId` values (`GV-065`)
@@ -1368,13 +1433,17 @@ pub fn format_sync_v2_call_text(
         });
 
     let colon_secs = parse_colon_duration_secs(content);
-    let dur_secs = param_u64(&["duration", "dur"]).or(colon_secs);
+    let dur_secs = param_u64(&["duration", "dur", "callTime", "call_time", "calltime"]).or(colon_secs);
     let action_missed = action.is_some_and(|a| a.contains("misscall"));
+    let action_calltime = matches!(
+        action,
+        Some("recommened.calltime" | "recommended.calltime")
+    );
     let reason_code = param_u64(&["reason"]);
 
     let is_missed = action_missed
         || matches!(dur_secs, Some(0))
-        || (dur_secs.is_none() && content.trim().is_empty());
+        || (!action_calltime && dur_secs.is_none() && content.trim().is_empty());
 
     let icon = if is_video { "📹" } else { "📞" };
     let kind_lbl = if is_video {
@@ -1998,6 +2067,16 @@ fn extract_sync_v2_oa_card(
     extract_oa_rich_card(msg_type_str, Some(&single))
 }
 
+fn is_usable_sync2_sender_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.starts_with("Hội thoại ")
+        && !trimmed.starts_with("Người dùng ")
+        && !trimmed.bytes().all(|b| b.is_ascii_digit())
+        && !is_opaque_global_sender_id(trimmed)
+}
+
 /// Convert a decoded `Sync2.Message.Message` into a [`StoredMessage`] ready for SQLite upsert.
 ///
 /// Drops unresolved base32 partitions (`GV-065`), invalid `Webcontent` messages lacking
@@ -2011,21 +2090,43 @@ pub fn sync2_message_to_stored_message(
     peer_thread_name: &str,
     noise_map: &ZNoiseIdMap,
 ) -> Option<StoredMessage> {
+    sync2_message_to_stored_message_with_names(
+        rec,
+        raw_partition_id,
+        self_uid,
+        my_name,
+        peer_thread_name,
+        noise_map,
+        None,
+    )
+}
+
+/// Variant of [`sync2_message_to_stored_message`] that also resolves group sender and
+/// quote author display names from `sender_names` (`uid -> display_name`).
+#[must_use]
+pub fn sync2_message_to_stored_message_with_names(
+    rec: &Sync2MessageRecord,
+    raw_partition_id: &str,
+    self_uid: &str,
+    my_name: &str,
+    peer_thread_name: &str,
+    noise_map: &ZNoiseIdMap,
+    sender_names: Option<&HashMap<String, String>>,
+) -> Option<StoredMessage> {
     let normalized = normalize_sync2_message(rec, raw_partition_id, self_uid, noise_map)?;
     let is_outgoing = normalized.uid_from == "0";
     let sender_name = if is_outgoing {
         my_name.to_owned()
+    } else if let Some(resolved) = sender_names
+        .and_then(|map| map.get(&normalized.uid_from))
+        .map(String::as_str)
+        .filter(|name| is_usable_sync2_sender_name(name))
+    {
+        resolved.trim().to_owned()
+    } else if is_usable_sync2_sender_name(peer_thread_name) {
+        peer_thread_name.trim().to_owned()
     } else {
-        let trimmed = peer_thread_name.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("Hội thoại ")
-            || trimmed.starts_with("Người dùng ")
-            || trimmed.chars().all(|c| c.is_ascii_digit())
-        {
-            String::new()
-        } else {
-            trimmed.to_owned()
-        }
+        String::new()
     };
     let real_sender_id = if is_outgoing {
         if self_uid.trim().is_empty() {
@@ -2405,6 +2506,37 @@ pub fn sync2_message_to_stored_message(
     if let Some(ref del_uid) = normalized.uid_sender_del {
         raw_meta.insert("uid_sender_del".into(), json!(del_uid));
     }
+    let sync_prop_val = normalized.property.as_ref().map(|p| {
+        json!({
+            "size": p.size.unwrap_or(0),
+            "color": p.color.unwrap_or(0),
+            "type": p.prop_type.unwrap_or(0),
+            "subType": p.sub_type.unwrap_or(0),
+            "ext": p.ext.clone().unwrap_or_default(),
+        })
+    });
+    let sync_rtf_content = first_att
+        .filter(|a| a.action.as_deref().is_some_and(|act| act.eq_ignore_ascii_case("rtf")))
+        .map(|a| {
+            json!({
+                "action": "rtf",
+                "title": a.title.clone().unwrap_or_default(),
+                "params": a.params.clone().unwrap_or_default(),
+            })
+        });
+    if sync_prop_val.is_some() || sync_rtf_content.is_some() {
+        let synthetic_item = json!({
+            "msgType": msg_type_str,
+            "propertyExt": sync_prop_val,
+        });
+        if let Some(fx) =
+            crate::chat::TextEffect::from_wire_item(&synthetic_item, sync_rtf_content.as_ref())
+        {
+            if let Ok(v) = serde_json::to_value(&fx) {
+                raw_meta.insert("text_effect".into(), v);
+            }
+        }
+    }
     if !normalized.mentions.is_empty() {
         if let Ok(val) = serde_json::to_value(&normalized.mentions) {
             raw_meta.insert("mentions".into(), val);
@@ -2424,8 +2556,17 @@ pub fn sync2_message_to_stored_message(
         if !q.owner_id.is_empty() {
             raw_meta.insert("reply_to_owner".into(), json!(q.owner_id));
         }
-        if !q.from_d.is_empty() {
-            raw_meta.insert("reply_to_sender".into(), json!(q.from_d));
+        let resolved_q_sender = if is_usable_sync2_sender_name(&q.from_d) {
+            Some(q.from_d.trim().to_owned())
+        } else {
+            sender_names
+                .and_then(|map| map.get(&q.owner_id))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| is_usable_sync2_sender_name(s))
+                .or_else(|| (!q.from_d.is_empty()).then(|| q.from_d.clone()))
+        };
+        if let Some(from_name) = resolved_q_sender {
+            raw_meta.insert("reply_to_sender".into(), json!(from_name));
         }
         let raw_q_msg = if !q.msg.is_empty() {
             q.msg.as_str()
